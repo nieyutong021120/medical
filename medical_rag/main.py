@@ -1,7 +1,7 @@
 """
 医疗智能助手RAG系统 - 主程序（改自 hr_compliance_rag/main.py）
 
-流程：意图路由(三分类) -> [明确问题] 查询重写 -> 混合检索(评分加权) -> 生成
+流程：意图路由(三分类) -> [明确问题] 查询重写 -> 混合检索(评分加权) -> 置信度闸门 -> 生成
                     -> [复杂/模糊] Agent 工具循环(检索/澄清追问) -> 生成或追问
 导诊科室与相关疾病为检索副产品：top-k 的 label 按 rrf_score 加权投票、
 related_diseases 聚合去重，零额外模型调用。
@@ -134,6 +134,13 @@ class MedicalSystem:
                 break
         return out
 
+    def _evidence_confident(self, chunks) -> bool:
+        """检索置信度闸门：top-1 融合分低于阈值判为无可靠证据。
+        向量检索永远返回最近邻，仅判断 chunks 为空形同虚设，故按分数拦。"""
+        if not chunks:
+            return False
+        return chunks[0].metadata.get("rrf_score", 0.0) >= self.config.confidence_threshold
+
     def _retrieve(self, question: str, history=None):
         """路由+重写+检索，返回 (route, chunks, rewritten)；越界/无命中时 chunks 为空
         （阶段二起主流程改用 _route_and_prepare，此方法保留供脚本/交互模式参考）"""
@@ -206,7 +213,7 @@ class MedicalSystem:
         if route == 'clarify':
             return {"route": route, "answer": prep["clarification"], "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
-        if not chunks:
+        if not self._evidence_confident(chunks):
             return {"route": "no_match", "answer": NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
@@ -252,7 +259,7 @@ class MedicalSystem:
                    "rewritten_query": question}
             yield prep["clarification"]
             return
-        if not chunks:
+        if not self._evidence_confident(chunks):
             yield {"route": "no_match", "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": rewritten}
             yield NO_MATCH_ANSWER

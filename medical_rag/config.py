@@ -22,6 +22,7 @@ class MedicalConfig:
     # 检索配置
     top_k: int = 5          # 最终返回的参考QA数量
     retriever_k: int = 10   # 单路(向量/BM25)召回候选数，供RRF融合
+    confidence_threshold: float = 0.032  # top-1 融合分下限，低于则判无可靠证据、走 no_match（评测扫参得到）
 
     # 生成配置（沿用现有项目）
     temperature: float = 0.2
