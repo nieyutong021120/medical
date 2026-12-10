@@ -599,3 +599,86 @@
     }
   }
 }
+  /* ==================== 体检报告分析（Batch B） ==================== */
+  .hr-app .report-welcome {
+    display: flex;
+    gap: 18px;
+    align-items: flex-start;
+    padding: 22px 24px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+  }
+  .hr-app .rw-icon {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 46px;
+    height: 46px;
+    border-radius: 12px;
+    color: #ffffff;
+    background: var(--brand-grad);
+  }
+  .hr-app .rw-icon svg { width: 22px; height: 22px; }
+
+  .hr-app .report-file-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 11px 14px;
+    border: 1.5px dashed var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-soft);
+    font-size: 13.5px;
+    transition: border-color 0.2s, color 0.2s;
+  }
+  .hr-app .report-file-btn svg { width: 16px; height: 16px; flex: none; color: var(--brand); }
+  .hr-app .report-file-btn:hover { border-color: var(--brand); color: var(--text); }
+  .hr-app .report-file-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .hr-app .report-card { display: flex; flex-direction: column; gap: 13px; }
+  .hr-app .rc-items { display: flex; flex-wrap: wrap; gap: 6px; }
+  .hr-app .rc-chip {
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-soft);
+    background: var(--bg);
+  }
+  .hr-app .rc-chip.flag-high, .hr-app .rc-chip.flag-positive {
+    color: var(--danger);
+    border-color: rgba(244, 63, 94, 0.3);
+    background: rgba(244, 63, 94, 0.06);
+  }
+  .hr-app .rc-chip.flag-low {
+    color: #d97706;
+    border-color: rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.07);
+  }
+  .hr-app .rc-chip.flag-normal, .hr-app .rc-chip.flag-negative {
+    color: #059669;
+    border-color: rgba(16, 185, 129, 0.3);
+    background: rgba(16, 185, 129, 0.06);
+  }
+  .hr-app .rc-chip.flag-unknown { opacity: 0.65; }
+  .hr-app .rc-section { display: flex; flex-direction: column; gap: 4px; }
+  .hr-app .rc-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .hr-app .rc-title::before {
+    content: "";
+    width: 3.5px;
+    height: 14px;
+    border-radius: 2px;
+    background: var(--brand-grad);
+  }
+  .hr-app .rc-body { font-size: 14px; line-height: 1.75; color: var(--text); white-space: pre-line; }

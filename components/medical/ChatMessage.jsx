@@ -5,13 +5,50 @@
 // - 新增科室徽章(msg.department)与相关疾病标签(msg.related_diseases)
 // - 溯源从"法条链接"改为"参考QA卡片"（点击打开抽屉）
 // 旧：points/contact/suggestions/confidence/related 等HR静态知识分支已移除
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { animate } from "animejs";
 import Icon from "./Icons.jsx";
 
 function fmtTime(ts) {
   const d = new Date(ts);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+// 体检报告解读卡（Batch B）：顶部规则库异常项标签 + 正文按 "## " 分节渲染
+const FLAG_CN = { high: "偏高", low: "偏低", normal: "正常", positive: "阳性", negative: "阴性", unknown: "待确认" };
+
+function ReportCardBody({ msg }) {
+  const sections = useMemo(() => {
+    const text = (msg.text || "").trim();
+    if (!text) return [];
+    return text.split(/^## /m)
+      .map((p) => {
+        const idx = p.indexOf("\n");
+        return idx < 0
+          ? { title: p.trim(), body: "" }
+          : { title: p.slice(0, idx).trim(), body: p.slice(idx + 1).trim() };
+      })
+      .filter((s) => s.title);
+  }, [msg.text]);
+  return (
+    <div className="report-card">
+      {(msg.items || []).length > 0 && (
+        <div className="rc-items">
+          {msg.items.map((it, i) => (
+            <span key={i} className={"rc-chip flag-" + it.flag}>
+              {it.name} {it.value}{it.ref ? `（参考 ${it.ref}）` : ""} · {FLAG_CN[it.flag] || it.flag}
+            </span>
+          ))}
+        </div>
+      )}
+      {sections.map((s, i) => (
+        <section key={i} className="rc-section">
+          <h3 className="rc-title">{s.title}</h3>
+          {s.body && <p className="rc-body">{s.body}</p>}
+        </section>
+      ))}
+    </div>
+  );
 }
 
 export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onAsk, onRevealed, onStream }) {
@@ -104,10 +141,14 @@ export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onA
             <div className="mb-1.5 text-[12px] text-fg-muted">已理解为：{msg.rewrittenQuery}</div>
           )}
 
-          <p className={"text-[14.5px] [overflow-wrap:anywhere]" + (msg.kind === "rag" ? " [white-space:pre-line]" : "")}>
-            {(msg.text || "").slice(0, shown)}
-            {(typing && !revealed) || msg.streaming ? <span className="caret" /> : null}
-          </p>
+          {msg.kind === "report" ? (
+            <ReportCardBody msg={msg} />
+          ) : (
+            <p className={"text-[14.5px] [overflow-wrap:anywhere]" + (msg.kind === "rag" ? " [white-space:pre-line]" : "")}>
+              {(msg.text || "").slice(0, shown)}
+              {(typing && !revealed) || msg.streaming ? <span className="caret" /> : null}
+            </p>
+          )}
 
           {revealed && msg.note && (
             <div className="bot-note" style={{ animationDelay: `${tailDelay * 0.35}ms` }}>

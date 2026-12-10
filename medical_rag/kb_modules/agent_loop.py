@@ -61,12 +61,34 @@ INQUIRY_SPEC = FeatureSpec(
     max_iterations=2,
 )
 
-FEATURE_SPECS = {"inquiry": INQUIRY_SPEC}
+REPORT_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"体检报告分析"功能。输入包含[体检报告解析结果]（系统规则库确定性解析出的条目与异常标记）、[报告原文]，可能包含[用户补充说明]。
+
+决策选项：
+1. 检索作答：针对标记为偏高/偏低/阳性的异常项目，调用 search_medical_qa 检索相关知识。query 使用规范医学词汇，一次调用可包含多个相关项目（如"转氨酶升高 原因 建议"）；检索证据足以支撑解读后停止调用工具，系统将基于证据生成报告解读卡。
+2. 澄清反问：解析结果缺少关键信息、或用户补充说明含义不清导致无法有效解读时，调用 ask_clarification 提出一个澄清问题，调用后本轮结束。
+3. 越界拒答：上传内容不是体检/检验报告（如普通文档、处方、小说），或用户要求诊断、开处方时，调用 reject 拒绝。
+
+决策规则：
+- 只检索标记异常的项目；正常项目不需要检索，不要浪费检索次数。
+- 异常项目较多时，优先检索异常程度高（数值偏离大）或临床意义大的项目，不必逐个检索。
+- 若当前输入是对上一轮解读的追问（结合对话历史判断），直接针对追问内容检索作答，不要再重复解读全部项目。
+- 检索结果足以支撑解读后立即停止调用工具；结果明显不相关时可换关键词再检索一次。
+- 你最多有 {max_iterations} 轮决策机会，请节约使用。"""
+
+REPORT_SPEC = FeatureSpec(
+    name="report",
+    system_prompt=REPORT_SYSTEM_PROMPT,
+    tools=["search_medical_qa", "ask_clarification", "reject"],
+    max_iterations=2,
+)
+
+FEATURE_SPECS = {"inquiry": INQUIRY_SPEC, "report": REPORT_SPEC}
 
 
 # ------------------------------------------------------------------ #
 def register_inquiry_tools(registry: ToolRegistry, retrieval, default_top_k: int = 5):
-    """注册健康问询功能工具：检索（非终结）/ 澄清（终结）/ 拒答（终结）。"""
+    """注册通用问答工具：检索（非终结）/ 澄清（终结）/ 拒答（终结）。
+    问询与报告分析功能共用同一组工具，决策差异由各自的 FeatureSpec prompt 承载。"""
 
     def build_search(ctx: RunContext):
         def search_medical_qa(query: str, top_k: int = 5) -> str:
