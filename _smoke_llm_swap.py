@@ -24,7 +24,8 @@ except Exception as e:
 from config import DEFAULT_CONFIG
 from kb_modules.dialogue import DialogueModule
 from kb_modules.generation import GenerationModule
-from kb_modules.agent import AgentModule
+from kb_modules.harness import ToolRegistry
+from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_inquiry_tools
 from langchain_core.documents import Document
 
 print(f"[2/5] 意图路由 (model={DEFAULT_CONFIG.llm_model}, temperature={DEFAULT_CONFIG.temperature})", flush=True)
@@ -62,7 +63,7 @@ for piece in gen.generate_answer_stream("糖尿病有哪些症状？", docs):
     n += len(piece)
 print(f"  流式 OK: 首块={str(first)[:30]!r}, 共 {n} 字符", flush=True)
 
-print("[5/5] Agent 工具调用（stub 检索返回数据集真实 QA，仅验证工具链路）", flush=True)
+print("[5/5] 循环引擎工具调用（stub 检索返回数据集真实 QA，仅验证决策-执行链路）", flush=True)
 pool = []
 with open(ROOT / "Huatuo-Lite" / "format_data.jsonl", encoding="utf-8") as f:
     for i, line in enumerate(f):
@@ -85,16 +86,20 @@ class StubRetrieval:
                     break
         return hits
 
-agent = AgentModule(StubRetrieval(), model_name=DEFAULT_CONFIG.llm_model,
-                    temperature=DEFAULT_CONFIG.temperature, max_iterations=2, top_k=5)
-for q in ["我最近头晕该怎么办？", "肚子疼还恶心头晕是怎么回事？"]:
-    events = list(agent.run(q))
+registry = ToolRegistry()
+register_inquiry_tools(registry, StubRetrieval(), default_top_k=5)
+loop = AgentLoop(registry, model_name=DEFAULT_CONFIG.llm_model,
+                 temperature=DEFAULT_CONFIG.temperature)
+for q in ["我最近头晕该怎么办？", "肚子疼还恶心头晕是怎么回事？", "今天天气怎么样？"]:
+    events = list(loop.run(FEATURE_SPECS["inquiry"], q))
     tools = [e for e in events if e.get("_event") == "tool"]
-    res = [e for e in events if e.get("_event") == "agent_result"][-1]
+    res = [e for e in events if e.get("_event") == "loop_result"][-1]
     print(f"  '{q}' -> tools={[t['name'] for t in tools]} action={res['action']}", flush=True)
     if res["action"] == "clarify":
-        print("    澄清问题:", res["clarification"][:80], flush=True)
+        print("    澄清问题:", (res["clarification"] or "（兜底）")[:80], flush=True)
     if res["action"] == "answer":
         print(f"    检索到 {len(res['chunks'])} 条, rewritten='{res['rewritten']}'", flush=True)
+    if res["action"] == "reject":
+        print("    拒答原因:", res["reject_reason"] or "（无）", flush=True)
 
 print("冒烟完成", flush=True)

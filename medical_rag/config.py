@@ -22,14 +22,16 @@ class MedicalConfig:
     # 检索配置
     top_k: int = 5          # 最终返回的参考QA数量
     retriever_k: int = 10   # 单路(向量/BM25)召回候选数，供RRF融合
+    # 置信度闸门（双信号 OR）：top-1 rrf 共识分 >= rrf 阈值，或 向量最近邻 L2 距离 <= dist 阈值，即放行。
+    # 单信号各有盲区：rrf 对高频话题误杀（两路各推正确文档、共识分仅 0.0169，如"感冒 治疗 方法"）；
+    # dist 对关键词形态无区分度（扫参：证据正确/错误的距离中位 0.470/0.466，几乎重合）。
+    # OR 组合扫参（300Q×5 形态）：整体正确率 75.5%→82.6%，误杀 10.1%→2.9%，漏网 6.2%→10.9%。
+    rrf_confidence_threshold: float = 0.028   # rrf 共识分下限（两路前 10 共识）
+    dist_confidence_threshold: float = 0.55   # 向量最近邻 L2 距离上限（越小越可靠）
 
     # 生成配置（沿用现有项目）
     temperature: float = 0.2
     max_tokens: int = 2048
-
-    # Agent 配置（阶段二：复杂/模糊问题走工具调用 Agent，简单问题保持快速路径）
-    agent_enabled: bool = True       # 关闭后 complex_or_ambiguous 也走快速路径
-    agent_max_iterations: int = 2    # Agent 最多决策轮数（每轮 1 次 LLM 调用，控制 RPM 消耗）
 
     @classmethod
     def from_dict(cls, config_dict: Dict[str, Any]) -> 'MedicalConfig':

@@ -1,10 +1,13 @@
-"""SQLite 持久化层：用户账号（JWT 认证）+ 对话历史（按用户 id 隔离）。
+"""SQLite 持久化层：用户账号（JWT 认证）+ 对话历史（按用户 id 隔离）+ 线程事件流。
 
 标准库 sqlite3，WAL 模式，每请求独立连接（线程安全，配合 FastAPI sync 端点线程池）。
-DB 文件 backend/data/medical_assistant.db。users + conversations + messages 三表：
+DB 文件 backend/data/medical_assistant.db。五表：
 conversations.client_id 列现存用户 id（旧 Cookie 匿名 id 数据已弃用）；
 消息核心字段进列，kind 相关的异构字段（points/note/sources/...）进 payload_json，
 fresh（打字机瞬时态）不落盘。删除会话级联删除其消息。
+threads/events（P0 新增）：Agent 任务执行层——线程状态机 + 不可变事件流。
+messages 继续做用户可见文本的展示层；threads/events 记录执行过程（状态、工具轨迹、审计）。
+threads.conv_id 仅关联不设外键：删除会话不删线程，执行记录作为审计留存。
 """
 
 import hashlib
@@ -55,6 +58,31 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, ts);
 CREATE INDEX IF NOT EXISTS idx_conv_client ON conversations(client_id, updated_at);
+CREATE TABLE IF NOT EXISTS threads (
+    id               TEXT PRIMARY KEY,
+    user_id          TEXT NOT NULL,
+    conv_id          TEXT,
+    type             TEXT NOT NULL DEFAULT 'qa',
+    status           TEXT NOT NULL DEFAULT 'idle',
+    snapshot_json    TEXT,
+    pending_event_id TEXT,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    id           TEXT PRIMARY KEY,
+    thread_id    TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+    run_id       TEXT NOT NULL,
+    turn         INTEGER NOT NULL,
+    seq          INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    text         TEXT,
+    payload_json TEXT,
+    ts           INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_thread_seq ON events(thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(thread_id, run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_threads_user ON threads(user_id, updated_at);
 """
 
 
@@ -258,3 +286,121 @@ def update_message_feedback(client_id: str, msg_id: str, feedback) -> bool:
             (feedback, msg_id, client_id),
         )
         return cur.rowcount > 0
+
+
+# ---------- 线程与事件（Agent 任务执行层） ----------
+
+def _thread_to_dict(row: sqlite3.Row) -> dict:
+    """threads 行 → 线程 dict（snapshot_json 还原为 dict）。"""
+    return {
+        "id": row["id"], "user_id": row["user_id"], "conv_id": row["conv_id"],
+        "type": row["type"], "status": row["status"],
+        "pending_event_id": row["pending_event_id"],
+        "snapshot": json.loads(row["snapshot_json"]) if row["snapshot_json"] else {},
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
+def _event_to_dict(row: sqlite3.Row) -> dict:
+    """events 行 → 事件 dict（payload_json 还原为 dict）。"""
+    return {
+        "id": row["id"], "thread_id": row["thread_id"], "run_id": row["run_id"],
+        "turn": row["turn"], "seq": row["seq"], "kind": row["kind"],
+        "text": row["text"], "payload": json.loads(row["payload_json"] or "{}"),
+        "ts": row["ts"],
+    }
+
+
+def get_thread_by_conv(user_id: str, conv_id: str):
+    """按会话 id 找线程（一对话一线程），不存在返回 None。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM threads WHERE user_id = ? AND conv_id = ?",
+            (user_id, conv_id),
+        ).fetchone()
+        return _thread_to_dict(row) if row else None
+
+
+def create_thread(user_id: str, conv_id=None, type_="qa"):
+    """新建线程（初始 idle），返回完整线程 dict。"""
+    tid = str(uuid.uuid4())
+    now = _now_ms()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO threads (id, user_id, conv_id, type, status, snapshot_json, "
+            "pending_event_id, created_at, updated_at) VALUES (?, ?, ?, ?, 'idle', NULL, NULL, ?, ?)",
+            (tid, user_id, conv_id, type_, now, now),
+        )
+    return get_thread(user_id, tid)
+
+
+def get_thread(user_id: str, thread_id: str):
+    """取用户单个线程（含快照），不存在或不属于该用户返回 None。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM threads WHERE id = ? AND user_id = ?", (thread_id, user_id)
+        ).fetchone()
+        return _thread_to_dict(row) if row else None
+
+
+def update_thread_status(user_id: str, thread_id: str, status: str, snapshot=None) -> bool:
+    """迁移线程状态；snapshot=None 时清空快照（非等待态不带快照），返回是否命中。"""
+    snap_json = json.dumps(snapshot, ensure_ascii=False) if snapshot is not None else None
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE threads SET status = ?, snapshot_json = ?, updated_at = ? "
+            "WHERE id = ? AND user_id = ?",
+            (status, snap_json, _now_ms(), thread_id, user_id),
+        )
+        return cur.rowcount > 0
+
+
+def append_event(thread_id: str, event: dict) -> dict:
+    """追加不可变事件（seq 线程内自增，同事务刷新线程 updated_at），返回带 id/seq/ts 的事件。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE thread_id = ?", (thread_id,)
+        ).fetchone()
+        seq = row[0]
+        eid, ts = str(uuid.uuid4()), _now_ms()
+        payload = json.dumps(event.get("payload") or {}, ensure_ascii=False)
+        conn.execute(
+            "INSERT INTO events (id, thread_id, run_id, turn, seq, kind, text, payload_json, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (eid, thread_id, event["run_id"], event["turn"], seq,
+             event["kind"], event.get("text"), payload, ts),
+        )
+        conn.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (ts, thread_id))
+        return {
+            "id": eid, "thread_id": thread_id, "run_id": event["run_id"],
+            "turn": event["turn"], "seq": seq, "kind": event["kind"],
+            "text": event.get("text"), "payload": event.get("payload") or {}, "ts": ts,
+        }
+
+
+def count_events(thread_id: str, kind: str = None) -> int:
+    """统计线程事件数（kind 给定时只数该类，如 user_message 数 = 已完成轮次）。"""
+    with _connect() as conn:
+        if kind:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE thread_id = ? AND kind = ?",
+                (thread_id, kind),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+        return row[0]
+
+
+def list_events(thread_id: str, after_seq: int = 0, run_id: str = None) -> list:
+    """按 seq 升序列出事件；after_seq 为断点重放游标，run_id 过滤某次执行。"""
+    sql = "SELECT * FROM events WHERE thread_id = ? AND seq > ?"
+    args = [thread_id, after_seq]
+    if run_id:
+        sql += " AND run_id = ?"
+        args.append(run_id)
+    sql += " ORDER BY seq"
+    with _connect() as conn:
+        rows = conn.execute(sql, args).fetchall()
+        return [_event_to_dict(r) for r in rows]

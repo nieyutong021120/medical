@@ -1,8 +1,9 @@
 """
 医疗智能助手RAG系统 - 主程序（改自 hr_compliance_rag/main.py）
 
-流程：意图路由(三分类) -> [明确问题] 查询重写 -> 混合检索(评分加权) -> 生成
-                    -> [复杂/模糊] Agent 工具循环(检索/澄清追问) -> 生成或追问
+流程：功能决策循环(LLM 决策 -> Harness 执行 -> 观察反馈 -> 继续/终结)
+        -> [作答] 置信度闸门 -> 生成 -> [追问] 直接回复 -> [拒答] 拒答话术
+      决策空间按功能划分（问询：快速问答/澄清反问/越界拒答），功能由前端入口选择。
 导诊科室与相关疾病为检索副产品：top-k 的 label 按 rrf_score 加权投票、
 related_diseases 聚合去重，零额外模型调用。
 """
@@ -23,8 +24,9 @@ from kb_modules import (
     RetrievalModule,
     DialogueModule,
     GenerationModule,
-    AgentModule,
 )
+from kb_modules.harness import ToolRegistry
+from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_inquiry_tools
 
 load_dotenv()
 
@@ -34,11 +36,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-OUT_OF_SCOPE_ANSWER = (
-    "这个问题超出了医疗健康助手的服务范围。我可以解答症状咨询、疾病知识、"
+REJECT_ANSWER_SKELETON = (
+    "这类请求超出了我的服务范围{reason}。我可以解答症状咨询、疾病知识、"
     "用药常识、就医科室推荐等健康问题，试着问我一个健康相关的问题吧。"
 )
 NO_MATCH_ANSWER = "抱歉，没有检索到相关的参考问答。请尝试换一种描述，或补充症状细节。"
+FALLBACK_CLARIFY = "抱歉，我还没能完全理解你的问题，可以再补充一些症状细节吗？（如症状部位、持续时间、伴随症状）"
+
+
+def _reject_answer(reason: str) -> str:
+    """拒答话术：固定骨架 + LLM 给的简短原因（已截断 30 字），无原因时用通用文案。"""
+    r = (reason or "").strip()[:30]
+    return REJECT_ANSWER_SKELETON.format(reason=f"（{r}）" if r else "")
 
 
 class MedicalSystem:
@@ -51,7 +60,8 @@ class MedicalSystem:
         self.retrieval: RetrievalModule = None
         self.dialogue: DialogueModule = None
         self.generation: GenerationModule = None
-        self.agent: AgentModule = None
+        self.harness: ToolRegistry = None
+        self.loop: AgentLoop = None
 
         if not Path(self.config.data_path).exists():
             raise FileNotFoundError(f"数据文件不存在: {self.config.data_path}")
@@ -96,15 +106,15 @@ class MedicalSystem:
 
         self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
 
-        # 阶段二：复杂/模糊问题走工具调用 Agent（agent_enabled=False 时全部走快速路径）
-        if self.config.agent_enabled:
-            self.agent = AgentModule(
-                self.retrieval,
-                model_name=self.config.llm_model,
-                temperature=self.config.temperature,
-                max_iterations=self.config.agent_max_iterations,
-                top_k=self.config.top_k,
-            )
+        # 循环与工具（Batch A）：Harness 工具注册表 + 决策-执行-反馈循环引擎，
+        # 按功能模板驱动（问询 = 快速问答/澄清反问/越界拒答），功能由前端入口选择
+        self.harness = ToolRegistry()
+        register_inquiry_tools(self.harness, self.retrieval, default_top_k=self.config.top_k)
+        self.loop = AgentLoop(
+            self.harness,
+            model_name=self.config.llm_model,
+            temperature=self.config.temperature,
+        )
 
         stats = self.ingestion.get_statistics()
         print("\n知识库统计:")
@@ -134,79 +144,92 @@ class MedicalSystem:
                 break
         return out
 
-    def _retrieve(self, question: str, history=None):
-        """路由+重写+检索，返回 (route, chunks, rewritten)；越界/无命中时 chunks 为空
-        （阶段二起主流程改用 _route_and_prepare，此方法保留供脚本/交互模式参考）"""
-        route = self.dialogue.query_router(question)
-        if route == 'out_of_scope':
-            return route, [], question
-        # 旧：rewritten = self.dialogue.query_rewrite(question)（单轮重写）
-        rewritten = (self.dialogue.rewrite_with_history(question, history)
-                     if history else self.dialogue.query_rewrite(question))
-        chunks = self.retrieval.hybrid_search(rewritten, top_k=self.config.top_k)
-        return route, chunks, rewritten
+    def _evidence_confident(self, chunks) -> bool:
+        """检索置信度闸门（双信号 OR）：两路共识(rrf) 或 向量语义足够近(dist) 即放行。
+        单信号盲区：rrf 对高频话题误杀（两路各推正确文档、共识分低，如"感冒"）；
+        dist 对关键词形态无区分度（扫参：证据正确/错误距离中位 0.470/0.466）。
+        OR 组合扫参（300Q×5 形态）：整体正确率 75.5%→82.6%，误杀 10.1%→2.9%，漏网 6.2%→10.9%。"""
+        if not chunks:
+            return False
+        meta = chunks[0].metadata
+        if meta.get("rrf_score", 0.0) >= self.config.rrf_confidence_threshold:
+            return True
+        dist = meta.get("vector_top1_dist")
+        return dist is not None and dist <= self.config.dist_confidence_threshold
 
-    def _rewrite_and_search(self, question: str, history=None):
-        """快速路径的重写+检索（不含路由），也用作 Agent 回退"""
-        rewritten = (self.dialogue.rewrite_with_history(question, history)
-                     if history else self.dialogue.query_rewrite(question))
-        chunks = self.retrieval.hybrid_search(rewritten, top_k=self.config.top_k)
-        return chunks, rewritten
-
-    def _route_and_prepare(self, question: str, history=None):
-        """
-        阶段二分流（生成器）：
-          途中 yield {"_event":"tool",…}（Agent 工具轨迹，供 SSE 展示）
-          末尾 yield {"_event":"prep", route, chunks, rewritten, clarification}
-        路由三分：medical_qa→快速路径；complex_or_ambiguous→Agent（澄清/检索作答/回退）；
-        out_of_scope→兜底。调用次数预算：快速=3，Agent一次决策=3，澄清=2，最坏=4。
-        """
-        route = self.dialogue.query_router(question, history)
-        if route == 'out_of_scope':
-            yield {"_event": "prep", "route": route, "chunks": [],
-                   "rewritten": question, "clarification": ""}
+    @staticmethod
+    def _emit(sink, kind: str, text: str = None, **payload):
+        """事件回调：sink 为 None（脚本/交互模式）时静默，保证评测脚本零改动。"""
+        if sink is None:
             return
+        sink({"kind": kind, "text": text, "payload": payload})
 
-        if route == 'complex_or_ambiguous' and self.agent is not None:
-            result = None
-            for ev in self.agent.run(question, history):
-                if ev.get("_event") == "agent_result":
-                    result = ev
-                else:
-                    yield ev  # tool 事件原样透传
-            if result["action"] == "clarify":
-                yield {"_event": "prep", "route": "clarify", "chunks": [],
-                       "rewritten": question, "clarification": result["clarification"]}
-                return
-            if result["action"] == "answer":
-                yield {"_event": "prep", "route": "agent", "chunks": result["chunks"],
-                       "rewritten": result["rewritten"], "clarification": ""}
-                return
-            # fallback：Agent 决策失败/检索为空 → 回退快速路径
-            logger.info("Agent 回退快速路径")
+    def _run_feature_loop(self, feature: str, question: str, history=None,
+                          sink=None, prior_clarification=None):
+        """
+        功能决策-执行循环（生成器）：
+          途中 yield {"_event":"tool",…}（工具轨迹，供 SSE 透传；sink 已落库）
+          末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason}
+        feature：功能名（对应前端入口与 threads.type），未注册回退 inquiry。
+        终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术。
+        调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3。
+        sink：事件回调（decision/tool_call/terminate 落线程事件流）。
+        """
+        spec = FEATURE_SPECS.get(feature) or FEATURE_SPECS["inquiry"]
+        result = None
+        for ev in self.loop.run(spec, question, history,
+                                prior_clarification=prior_clarification, sink=sink):
+            if ev.get("_event") == "loop_result":
+                result = ev
+            else:
+                yield ev  # tool 事件原样透传
+        if result is None:
+            # 防御：循环引擎必然产出 loop_result，此分支仅兜底
+            logger.warning("循环引擎未产出结果，兜底澄清")
+            result = {"action": "clarify", "chunks": [], "rewritten": question,
+                      "clarification": "", "reject_reason": ""}
+        action = result["action"]
+        if action == "answer":
+            yield {"_event": "prep", "route": "agent", "chunks": result["chunks"],
+                   "rewritten": result["rewritten"], "clarification": "",
+                   "reject_reason": ""}
+            return
+        if action == "clarify":
+            yield {"_event": "prep", "route": "clarify", "chunks": [],
+                   "rewritten": question,
+                   "clarification": result["clarification"] or FALLBACK_CLARIFY,
+                   "reject_reason": ""}
+            return
+        # reject：越界/能力边界拒答
+        logger.info(f"功能 '{feature}' 决策拒答: {result['reject_reason'] or '（无原因）'}")
+        yield {"_event": "prep", "route": "out_of_scope", "chunks": [],
+               "rewritten": question, "clarification": "",
+               "reject_reason": result["reject_reason"]}
 
-        chunks, rewritten = self._rewrite_and_search(question, history)
-        yield {"_event": "prep", "route": "medical_qa", "chunks": chunks,
-               "rewritten": rewritten, "clarification": ""}
-
-    def ask_with_sources(self, question: str, history=None) -> dict:
-        """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query}"""
+    def ask_with_sources(self, question: str, history=None, event_sink=None,
+                         prior_clarification=None, feature: str = "inquiry") -> dict:
+        """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query}
+        event_sink：事件回调（后端写线程事件流）；prior_clarification：上一轮追问内容；
+        feature：功能名（前端入口选择，对应功能模板与 threads.type）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
             raise ValueError("请先构建知识库")
 
         # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
-        for ev in self._route_and_prepare(question, history):
+        for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
+                                         prior_clarification=prior_clarification):
             if ev.get("_event") == "prep":
-                prep = ev  # 非流式接口丢弃 tool 轨迹事件
+                prep = ev  # 非流式接口丢弃 tool 轨迹事件（事件已由 sink 记录）
         route, chunks, rewritten = prep["route"], prep["chunks"], prep["rewritten"]
+        self._emit(event_sink, "meta", route=route, rewritten_query=rewritten)
         if route == 'out_of_scope':
-            return {"route": route, "answer": OUT_OF_SCOPE_ANSWER, "sources": [],
+            return {"route": route, "answer": _reject_answer(prep["reject_reason"]), "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
         if route == 'clarify':
+            self._emit(event_sink, "clarify", text=prep["clarification"])
             return {"route": route, "answer": prep["clarification"], "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
-        if not chunks:
+        if not self._evidence_confident(chunks):
             return {"route": "no_match", "answer": NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
@@ -229,14 +252,19 @@ class MedicalSystem:
             "rewritten_query": rewritten,
         }
 
-    def ask_stream(self, question: str, history=None):
-        """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)"""
+    def ask_stream(self, question: str, history=None, prior_clarification=None,
+                   feature: str = "inquiry", event_sink=None):
+        """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)
+        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名。
+        事件写库：tool 事件由后端从 yield 的片段记录；event_sink 只落 decision/terminate 类
+        事件（后端过滤 tool_call 避免双写）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
             raise ValueError("请先构建知识库")
 
         # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
-        for ev in self._route_and_prepare(question, history):
+        for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
+                                         prior_clarification=prior_clarification):
             if ev.get("_event") == "prep":
                 prep = ev
             else:
@@ -245,14 +273,14 @@ class MedicalSystem:
         if route == 'out_of_scope':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question}
-            yield OUT_OF_SCOPE_ANSWER
+            yield _reject_answer(prep["reject_reason"])
             return
         if route == 'clarify':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question}
             yield prep["clarification"]
             return
-        if not chunks:
+        if not self._evidence_confident(chunks):
             yield {"route": "no_match", "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": rewritten}
             yield NO_MATCH_ANSWER
@@ -284,16 +312,21 @@ class MedicalSystem:
         self.initialize_system()
         self.build_knowledge_base()
         print("交互式问答 (输入'退出'结束):")
+        history = []
         while True:
             try:
                 user_input = input("\n您的问题: ").strip()
                 if user_input.lower() in ['退出', 'quit', 'exit', '']:
                     break
-                result = self.ask_with_sources(user_input)
+                # 旧：result = self.ask_with_sources(user_input)（每轮无历史，Agent 追问形同失忆）
+                result = self.ask_with_sources(user_input, history or None)
                 print(f"\n[意图: {result['route']} | 建议科室: {result['department']}]")
                 print(result["answer"])
                 if result["related_diseases"]:
                     print("相关疾病:", "、".join(result["related_diseases"]))
+                history.append({"role": "user", "text": user_input})
+                history.append({"role": "assistant", "text": result["answer"]})
+                history = history[-10:]  # 只保留最近 5 轮，控制 prompt 长度
             except KeyboardInterrupt:
                 break
             except Exception as e:

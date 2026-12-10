@@ -1,4 +1,8 @@
-"""问答接口：一次性 / SSE 流式（均需登录）。"""
+"""问答接口：一次性 / SSE 流式（均需登录）。P0 起接入线程事件流：
+每轮问答打开/推进一个线程（threads 表状态机），执行过程事件落 events 表，
+SSE 粗粒度事件（tool/meta/done）带 id: 行（线程内 seq，断点重放游标）。
+前端旧解析器只认 event:/data: 行，id: 行对其无影响，向后兼容。
+"""
 
 import json
 import logging
@@ -7,12 +11,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from ..schemas.ask import AskIn
-from ..services import conversation_service, rag_service
+from ..services import conversation_service, rag_service, thread_service
 from .deps import current_user
 
 logger = logging.getLogger("medical-backend")
 
 router = APIRouter(prefix="/api", tags=["ask"])
+
+
+def _sse(event: str, data, seq=None) -> str:
+    """SSE 帧：粗粒度事件带 id: 行（seq 为 events 表线程内序号），delta 细粒度帧不带。"""
+    head = f"id: {seq}\n" if seq is not None else ""
+    return f"{head}event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 @router.post("/ask")
@@ -23,12 +33,35 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     system = rag_service.get_system(request.app)
     history = (conversation_service.build_history(_user["id"], body.conversation_id, question)
                if body.conversation_id else [])
+
+    thread = thread_service.get_or_create_thread(_user["id"], body.conversation_id or None,
+                                                 type_=body.feature)
+    thread_id = thread["id"]
+    prior = thread_service.prior_clarification(thread)
+    run_id = thread_service.uid()
+    turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
+
+    def sink(ev):
+        thread_service.record_event(thread_id, run_id, turn,
+                                    ev["kind"], text=ev.get("text"), payload=ev.get("payload"))
+
     try:
         # 旧：result = system.ask_with_sources(question)（单轮，无历史）
-        result = system.ask_with_sources(question, history=history)
+        result = system.ask_with_sources(question, history=history,
+                                         event_sink=sink, prior_clarification=prior,
+                                         feature=body.feature)
     except Exception as e:  # LLM/检索异常统一转为 500，前端展示错误气泡
         logger.exception("问答失败")
+        thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
+        thread_service.finish_turn(_user["id"], thread_id, "failed")
         raise HTTPException(status_code=500, detail=str(e))
+
+    thread_service.record_event(thread_id, run_id, turn, "assistant_message", text=result["answer"])
+    if result["route"] == "clarify":
+        thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
+                                   snapshot={"clarification": result["answer"]})
+    else:
+        thread_service.finish_turn(_user["id"], thread_id, "completed")
     return {
         "answer": result["answer"],
         "sources": result["sources"],
@@ -50,27 +83,65 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
     history = (conversation_service.build_history(_user["id"], body.conversation_id, question)
                if body.conversation_id else [])
 
-    def sse(event: str, data) -> str:
-        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
     def gen():
+        # 线程打开放在生成器内：客户端未消费时不产生轮次，避免状态卡在 running
+        thread = thread_service.get_or_create_thread(_user["id"], body.conversation_id or None,
+                                                     type_=body.feature)
+        thread_id = thread["id"]
+        prior = thread_service.prior_clarification(thread)
+        run_id = thread_service.uid()
+        turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
+        route = None
+        answer_parts = []
+
+        def sink(ev):
+            # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写
+            if ev["kind"] == "tool_call":
+                return
+            thread_service.record_event(thread_id, run_id, turn,
+                                        ev["kind"], text=ev.get("text"), payload=ev.get("payload"))
+
         try:
             # 旧：for piece in system.ask_stream(question)（单轮，无历史）
-            for piece in system.ask_stream(question, history=history):
+            for piece in system.ask_stream(question, history=history, prior_clarification=prior,
+                                           feature=body.feature, event_sink=sink):
                 if isinstance(piece, dict):
                     # 旧：所有 dict 一律按 meta 发送；阶段二引擎可 yield {"_event":"tool",…}
-                    # yield sse("meta", {**piece, "disclaimer": rag_service.DISCLAIMER})
                     event = piece.pop("_event", "meta")
                     if event == "meta":
-                        yield sse("meta", {**piece, "disclaimer": rag_service.DISCLAIMER})
+                        route = piece.get("route")
+                        seq = thread_service.record_event(
+                            thread_id, run_id, turn, "meta", payload=piece)["seq"]
+                        yield _sse("meta", {**piece, "disclaimer": rag_service.DISCLAIMER}, seq)
                     else:
-                        yield sse(event, piece)
+                        seq = thread_service.record_event(
+                            thread_id, run_id, turn, "tool_call",
+                            payload={"name": piece.get("name"), "args": piece.get("args")})["seq"]
+                        yield _sse(event, piece, seq)
                 else:
-                    yield sse("delta", {"text": piece})
-            yield sse("done", {})
+                    answer_parts.append(piece)
+                    yield _sse("delta", {"text": piece})
+            # 正常收尾：回答全文落事件，线程迁移终态
+            answer = "".join(answer_parts)
+            if route == "clarify":
+                thread_service.record_event(thread_id, run_id, turn, "clarify", text=answer)
+                thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
+                                           snapshot={"clarification": answer})
+            else:
+                thread_service.finish_turn(_user["id"], thread_id, "completed")
+            seq = thread_service.record_event(
+                thread_id, run_id, turn, "assistant_message", text=answer)["seq"]
+            yield _sse("done", {}, seq)
+        except GeneratorExit:
+            # 客户端断开：本轮中断，留 audit 事件并置失败（生成解耦由后续批次处理）
+            thread_service.record_event(thread_id, run_id, turn, "system", text="客户端断开连接")
+            thread_service.finish_turn(_user["id"], thread_id, "failed")
+            raise
         except Exception as e:
             logger.exception("流式问答失败")
-            yield sse("error", {"detail": str(e)})
+            thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
+            thread_service.finish_turn(_user["id"], thread_id, "failed")
+            yield _sse("error", {"detail": str(e)})
 
     return StreamingResponse(
         gen(),
