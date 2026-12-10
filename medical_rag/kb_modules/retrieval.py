@@ -47,22 +47,37 @@ class RetrievalModule:
                 return False
         return True
 
+    def _vector_search_with_scores(self, query: str, k: int) -> List[Document]:
+        """向量检索并记录原始 L2 距离（置信度闸门的绝对相似度信号，越小越相关）"""
+        docs = []
+        for doc, dist in self.vectorstore.similarity_search_with_score(query, k=k):
+            doc.metadata["vector_score"] = float(dist)
+            docs.append(doc)
+        return docs
+
     def _vector_search(self, query: str, k: int, filters: Dict[str, Any] = None) -> List[Document]:
         if filters:
             predicate: Callable[[Dict[str, Any]], bool] = lambda meta: self._match_filters(meta, filters)
             return self.vectorstore.similarity_search(query, k=k, filter=predicate)
-        return self.vector_retriever.invoke(query)
+        return self._vector_search_with_scores(query, k)
 
     # ------------------------------------------------------------------ #
     def hybrid_search(self, query: str, top_k: int = 5, filters: Dict[str, Any] = None) -> List[Document]:
-        """混合检索：向量(可前置过滤) + BM25(后置过滤兜底) -> RRF融合 -> 评分加权 -> top_k"""
+        """混合检索：向量(可前置过滤) + BM25(后置过滤兜底) -> RRF融合 -> 评分加权 -> top_k。
+        每条结果附带 vector_top1_dist（向量最近邻距离），供置信度闸门判定证据可靠性。"""
         vector_docs = self._vector_search(query, self.retriever_k, filters)
+        top1_dist = None
+        if vector_docs and "vector_score" in vector_docs[0].metadata:
+            top1_dist = vector_docs[0].metadata["vector_score"]
 
         bm25_docs = self.bm25_retriever.invoke(query)
         if filters:
             bm25_docs = [d for d in bm25_docs if self._match_filters(d.metadata, filters)]
 
         reranked = self._rrf_rerank(vector_docs, bm25_docs)
+        if top1_dist is not None:
+            for doc in reranked:
+                doc.metadata["vector_top1_dist"] = top1_dist
         return reranked[:top_k]
 
     def metadata_filtered_search(self, query: str, filters: Dict[str, Any], top_k: int = 5) -> List[Document]:

@@ -63,7 +63,7 @@ function Welcome({ onAsk, stats }) {
 }
 
 export default function ChatPanel({
-  messages, pending, toolStatus, stats, onSend, onCopy, onFeedback, onOpenSource, onAsk, onRevealed,
+  messages, pending, toolStatus, stats, hint, onSend, onCopy, onFeedback, onOpenSource, onAsk, onRevealed,
 }) {
   const scrollRef = useRef(null);
   const taRef = useRef(null);
@@ -125,6 +125,11 @@ export default function ChatPanel({
       </div>
 
       <div className="mx-auto w-full max-w-[928px] flex-none px-6 pb-3.5 pt-2.5 max-[640px]:px-3.5 max-[640px]:pb-2.5 max-[640px]:pt-2">
+        {hint && (
+          <p className="mb-2 flex items-center gap-1.5 text-[11.8px] text-fg-soft [&_svg]:size-[13px] [&_svg]:text-brand">
+            <Icon.info /> {hint}
+          </p>
+        )}
         <div className="composer-box">
           <textarea
             ref={taRef}

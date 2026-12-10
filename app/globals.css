@@ -223,6 +223,13 @@
     content: ""; position: absolute; left: -14px; top: 20%; bottom: 20%;
     width: 3px; border-radius: 0 3px 3px 0; background: var(--brand-grad);
   }
+  .side-nav-item .soon-badge {
+    margin-left: auto; flex: none;
+    padding: 2px 7px; border-radius: 999px;
+    font-size: 10px; font-weight: 500; letter-spacing: 0.3px;
+    color: rgba(232, 235, 244, 0.55);
+    background: rgba(255, 255, 255, 0.08);
+  }
 
   .side-conv {
     display: flex; align-items: center; gap: 6px;
