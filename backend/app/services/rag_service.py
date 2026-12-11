@@ -53,3 +53,8 @@ def get_system(app: FastAPI):
     if system is None:
         raise HTTPException(status_code=503, detail="RAG 尚未就绪")
     return system
+
+
+def parse_report_pdf(file_bytes: bytes) -> str:
+    """PDF 字节 → 报告文本（透传 medical_rag 的解析函数；文本型 PDF 直抽）。"""
+    return rag.parse_report_pdf(file_bytes)

@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .core.config import settings
 from .core.logging import setup_logging
 from .db.database import init_db
-from .routers import ask, auth, conversations, health, threads
+from .routers import ask, auth, conversations, health, reports, threads
 from .services import rag_service
 
 setup_logging()
@@ -39,5 +39,6 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(ask.router)
+app.include_router(reports.router)
 app.include_router(conversations.router)
 app.include_router(threads.router)

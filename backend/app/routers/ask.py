@@ -18,7 +18,7 @@ logger = logging.getLogger("medical-backend")
 
 router = APIRouter(prefix="/api", tags=["ask"])
 
-
+# 打包成标准格式，帧和帧之间按空行分隔
 def _sse(event: str, data, seq=None) -> str:
     """SSE 帧：粗粒度事件带 id: 行（seq 为 events 表线程内序号），delta 细粒度帧不带。"""
     head = f"id: {seq}\n" if seq is not None else ""
@@ -96,6 +96,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
 
         def sink(ev):
             # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写
+            # yield 实时传送给前端进行展示
             if ev["kind"] == "tool_call":
                 return
             thread_service.record_event(thread_id, run_id, turn,
@@ -120,7 +121,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
                         yield _sse(event, piece, seq)
                 else:
                     answer_parts.append(piece)
-                    yield _sse("delta", {"text": piece})
+                    yield _sse("delta", {"text": piece})  # 文本增量不带seq
             # 正常收尾：回答全文落事件，线程迁移终态
             answer = "".join(answer_parts)
             if route == "clarify":
@@ -145,6 +146,6 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
 
     return StreamingResponse(
         gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        media_type="text/event-stream",  # 告诉浏览器这是SSE流
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},  # 禁止任何一层缓存缓冲
     )

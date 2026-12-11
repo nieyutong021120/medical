@@ -8,6 +8,7 @@ Markdown==3.8.2
 sentence-transformers>=3.0.0
 rank_bm25==0.2.2
 jieba>=0.42.1
+pymupdf>=1.24.0  # 体检报告 PDF 文本抽取（文本型 PDF）
 # 旧：openai>=1.86.0,<2.0.0（Moonshot 时期锁定；现 langchain-openai 需要 openai>=2，实测环境 2.54/3.59）
 openai>=1.86.0
 python-dotenv>=1.0.0

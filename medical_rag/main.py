@@ -27,6 +27,7 @@ from kb_modules import (
 )
 from kb_modules.harness import ToolRegistry
 from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_inquiry_tools
+from kb_modules.report_parser import FLAG_CN, extract_pdf_text, parse_items
 
 load_dotenv()
 
@@ -42,12 +43,31 @@ REJECT_ANSWER_SKELETON = (
 )
 NO_MATCH_ANSWER = "抱歉，没有检索到相关的参考问答。请尝试换一种描述，或补充症状细节。"
 FALLBACK_CLARIFY = "抱歉，我还没能完全理解你的问题，可以再补充一些症状细节吗？（如症状部位、持续时间、伴随症状）"
+REPORT_NO_MATCH_ANSWER = "抱歉，报告解析完成但没有检索到足够的参考问答来生成解读，建议携带报告咨询医生。"
+
+
+def parse_report_pdf(file_bytes: bytes) -> str:
+    """PDF 字节 → 报告文本（供后端上传接口调用；文本型 PDF 直抽，扫描件返回空/少文本）。"""
+    return extract_pdf_text(file_bytes)
 
 
 def _reject_answer(reason: str) -> str:
     """拒答话术：固定骨架 + LLM 给的简短原因（已截断 30 字），无原因时用通用文案。"""
     r = (reason or "").strip()[:30]
     return REJECT_ANSWER_SKELETON.format(reason=f"（{r}）" if r else "")
+
+
+def _generate_guarded(generate_fn, *args):
+    """生成兜底：LLM 偶发返回空/过短回答时重试一次，仍失败返回 None（由调用方回退固定话术）。"""
+    answer = generate_fn(*args)
+    if answer and len(answer.strip()) >= 20:
+        return answer
+    logger.warning("生成回答为空或过短，重试一次")
+    answer = generate_fn(*args)
+    if answer and len(answer.strip()) >= 20:
+        return answer
+    logger.warning("生成重试仍为空或过短，回退固定话术")
+    return None
 
 
 class MedicalSystem:
@@ -234,7 +254,10 @@ class MedicalSystem:
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
         # 旧：answer = self.generation.generate_answer(question, chunks)（单轮）
-        answer = self.generation.generate_answer(question, chunks, history)
+        answer = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+        if answer is None:
+            return {"route": route, "answer": NO_MATCH_ANSWER, "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": rewritten}
         sources = [{
             "id": c.metadata.get("chunk_id", ""),
             "question": c.page_content,
@@ -302,7 +325,79 @@ class MedicalSystem:
             "rewritten_query": rewritten,
         }
         # 旧：yield from self.generation.generate_answer_stream(question, chunks)（单轮）
-        yield from self.generation.generate_answer_stream(question, chunks, history)
+        pieces = []
+        for piece in self.generation.generate_answer_stream(question, chunks, history):
+            pieces.append(piece)
+            yield piece
+        if not "".join(pieces).strip():
+            # LLM 偶发空流：退回一次性生成重试一次，仍失败用固定话术兜底
+            fallback = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+            yield fallback if fallback is not None else NO_MATCH_ANSWER
+
+    # ------------------------------------------------------------------ #
+    # 体检报告分析（Batch B）：解析与异常标记在上传接口层确定性完成，
+    # 此处组装决策输入 → report 决策循环 → 证据闸门 → 解读卡生成。
+    # ------------------------------------------------------------------ #
+    def analyze_report(self, report_text: str, description: str = "", history=None,
+                       event_sink=None, prior_clarification=None) -> dict:
+        """返回 {route, answer, sources, department, related_diseases, rewritten_query, items}
+        items：规则库解析出的条目（含异常标记），前端渲染报告卡头部。"""
+        if not all([self.retrieval, self.generation, self.dialogue]):
+            raise ValueError("请先构建知识库")
+
+        parsed = parse_items(report_text)
+        items = parsed["items"]
+        lines = ["[体检报告解析结果]"]
+        for it in items:
+            lines.append(
+                f"- {it['name']}: 结果 {it['value']} | 参考范围 {it['ref']} | 标记 {FLAG_CN.get(it['flag'], it['flag'])}"
+            )
+        if not items:
+            lines.append("（未解析出结构化条目，请依据报告原文判断）")
+        lines.append("[报告原文]")
+        lines.append(report_text[:1500])
+        if description and description.strip():
+            lines.append(f"[用户补充说明] {description.strip()}")
+        question = "\n".join(lines)
+
+        prep = None
+        for ev in self._run_feature_loop("report", question, history, sink=event_sink,
+                                         prior_clarification=prior_clarification):
+            if ev.get("_event") == "prep":
+                prep = ev
+        route, chunks, rewritten = prep["route"], prep["chunks"], prep["rewritten"]
+        self._emit(event_sink, "meta", route=route, rewritten_query=rewritten)
+        if route == "out_of_scope":
+            return {"route": route, "answer": _reject_answer(prep["reject_reason"]), "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": question, "items": items}
+        if route == "clarify":
+            self._emit(event_sink, "clarify", text=prep["clarification"])
+            return {"route": route, "answer": prep["clarification"], "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": question, "items": items}
+        if not self._evidence_confident(chunks):
+            return {"route": "no_match", "answer": REPORT_NO_MATCH_ANSWER, "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": rewritten, "items": items}
+
+        answer = _generate_guarded(self.generation.generate_report_card, question, chunks)
+        if answer is None:
+            answer = REPORT_NO_MATCH_ANSWER
+        sources = [{
+            "id": c.metadata.get("chunk_id", ""),
+            "question": c.page_content,
+            "answer": c.metadata.get("answer", ""),
+            "label": c.metadata.get("label", ""),
+            "score": c.metadata.get("score", 0),
+            "related_diseases": c.metadata.get("related_diseases", ""),
+        } for c in chunks]
+        return {
+            "route": route,
+            "answer": answer,
+            "sources": sources,
+            "department": self._vote_department(chunks),
+            "related_diseases": self._collect_diseases(chunks),
+            "rewritten_query": rewritten,
+            "items": items,
+        }
 
     # ------------------------------------------------------------------ #
     def run_interactive(self):
