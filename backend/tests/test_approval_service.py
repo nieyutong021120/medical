@@ -1,0 +1,193 @@
+"""审批协议 + 健康档案服务层确定性测试（Batch C，无需 LLM/检索，工作区 python 可跑）。
+
+覆盖：审批创建/同意落库（同事务）/拒绝不落库/重复决策幂等(conflict)/过期(expired)/
+跨用户隔离(not_found)/惰性过期列表/档案查询过滤/同 item+value 去重/
+provider 事件流（approval_requested/approval_decided）与线程状态迁移（awaiting_approval→completed）。
+
+运行（工作区 shell 即可，仅标准库）：
+  /d/anaconda/python.exe -X utf8 backend/tests/test_approval_service.py
+"""
+
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_DIR))
+
+from app.db import database as db          # noqa: E402
+from app.services import record_service, thread_service  # noqa: E402
+
+
+def fresh_db():
+    """隔离临时库：把 DB_PATH 指向临时文件后建表。"""
+    db.DB_PATH = Path(tempfile.mkdtemp(prefix="med_record_test_")) / "test.db"
+    db.init_db()
+
+
+def new_user(name):
+    return db.create_user(name, "pw-" + name)
+
+
+PASSED = []
+
+
+def check(name, cond, detail=""):
+    assert cond, f"FAIL: {name} {detail}"
+    PASSED.append(name)
+    print(f"  PASS {name}")
+
+
+def test_approval_lifecycle():
+    print("[1] 审批生命周期：创建→同意落库→重复决策幂等")
+    fresh_db()
+    u = new_user("alice")
+    thread = db.create_thread(u["id"], type_="record")
+    appr = db.create_approval(u["id"], thread["id"], 1, "record_write",
+                              [{"item": "疾病史", "value": "高血压"},
+                               {"item": "用药", "value": "氨氯地平"}],
+                              "高血压（疾病史）、氨氯地平（用药）", record_service.APPROVAL_TTL_MS)
+    check("创建即 pending", appr["status"] == "pending")
+    check("items 还原", appr["items"][1] == {"item": "用药", "value": "氨氯地平"})
+
+    status, decided, recs = record_service.decide(u["id"], appr["id"], "approve")
+    check("approve 返回 ok", status == "ok")
+    check("审批置 approved 且有决策时间", decided["status"] == "approved" and decided["decided_at"])
+    check("同事务落 2 条档案", len(recs) == 2)
+    rows = db.query_records(u["id"])
+    check("档案查询命中 2 条", len(rows) == 2)
+    check("档案来源线程/轮次", rows[0]["source_thread_id"] == thread["id"] and rows[0]["source_turn"] == 1)
+
+    status2, _, _ = record_service.decide(u["id"], appr["id"], "reject")
+    check("重复决策 conflict（幂等）", status2 == "conflict")
+    check("拒绝不改变档案", len(db.query_records(u["id"])) == 2)
+
+
+def test_reject_and_expiry():
+    print("[2] 拒绝不落库 + 过期（惰性置位）")
+    fresh_db()
+    u = new_user("bob")
+    thread = db.create_thread(u["id"], type_="record")
+    a1 = db.create_approval(u["id"], thread["id"], 1, "record_write",
+                            [{"item": "过敏史", "value": "青霉素"}], "青霉素（过敏史）",
+                            record_service.APPROVAL_TTL_MS)
+    status, decided, recs = record_service.decide(u["id"], a1["id"], "reject")
+    check("reject 返回 ok", status == "ok")
+    check("审批置 rejected", decided["status"] == "rejected")
+    check("拒绝不落档案", len(recs) == 0 and db.query_records(u["id"]) == [])
+
+    a2 = db.create_approval(u["id"], thread["id"], 2, "record_write",
+                            [{"item": "疾病史", "value": "糖尿病"}], "糖尿病（疾病史）", ttl_ms=0)
+    status2, decided2, recs2 = record_service.decide(u["id"], a2["id"], "approve")
+    check("过期审批返回 expired", status2 == "expired")
+    check("过期审批置 expired", decided2["status"] == "expired")
+    check("过期不落档案", len(recs2) == 0)
+
+    a3 = db.create_approval(u["id"], thread["id"], 3, "record_write",
+                            [{"item": "疾病史", "value": "哮喘"}], "哮喘（疾病史）",
+                            record_service.APPROVAL_TTL_MS)
+    pending = record_service.list_pending(u["id"])
+    check("待处理列表只含未过期", len(pending) == 1 and pending[0]["id"] == a3["id"])
+    a4 = db.create_approval(u["id"], thread["id"], 4, "record_write",
+                            [{"item": "疾病史", "value": "X"}], "X", ttl_ms=-1)
+    pending2 = record_service.list_pending(u["id"])
+    check("惰性过期后列表不变", len(pending2) == 1)
+    status3, _, _ = record_service.decide(u["id"], a4["id"], "approve")
+    check("惰性过期后决策 expired", status3 == "expired")
+
+
+def test_isolation_and_query():
+    print("[3] 跨用户隔离 + 档案查询过滤")
+    fresh_db()
+    alice, bob = new_user("alice"), new_user("bob")
+    t1 = db.create_thread(alice["id"], type_="record")
+    appr = db.create_approval(alice["id"], t1["id"], 1, "record_write",
+                              [{"item": "用药", "value": "阿司匹林"},
+                               {"item": "过敏史", "value": "青霉素"},
+                               {"item": "疾病史", "value": "高血压"}],
+                              "s", record_service.APPROVAL_TTL_MS)
+    record_service.decide(alice["id"], appr["id"], "approve")
+
+    status, _, _ = record_service.decide(bob["id"], appr["id"], "approve")
+    check("他人决策 not_found", status == "not_found")
+    check("他人档案为空", db.query_records(bob["id"]) == [])
+    check("get_approval 越权为 None", db.get_approval(bob["id"], appr["id"]) is None)
+
+    check("关键词过滤（用药）", [r["value"] for r in db.query_records(alice["id"], "用药")]
+          == ["阿司匹林"])
+    check("关键词命中 value（阿司匹林）", len(db.query_records(alice["id"], "阿司匹林")) == 1)
+    check("无关键词返回全部", len(db.query_records(alice["id"])) == 3)
+    check("limit 生效", len(db.query_records(alice["id"], limit=1)) == 1)
+
+
+def test_dedupe_and_provider_flow():
+    print("[4] 同条目去重 + provider 事件流与线程状态迁移")
+    fresh_db()
+    u = new_user("carol")
+    thread = db.create_thread(u["id"], type_="record")
+    provider = record_service.make_provider(u["id"], thread["id"], "run-1", 1)
+
+    entries = [{"item": "疾病史", "value": "高血压"}, {"item": "用药", "value": "氨氯地平"}]
+    appr = provider["create_approval"](entries, "高血压（疾病史）、氨氯地平（用药）")
+    check("provider 建审批", appr["status"] == "pending")
+    check("provider 查询空档案", provider["query_records"]("用药") == [])
+
+    ev1 = db.list_events(thread["id"])
+    check("approval_requested 事件已落", any(e["kind"] == "approval_requested" for e in ev1))
+
+    thread_service.finish_turn(u["id"], thread["id"], "awaiting_approval",
+                               snapshot={"approval_id": appr["id"]})
+    status, _, recs = record_service.decide(u["id"], appr["id"], "approve")
+    check("决策 ok 且落 2 条", status == "ok" and len(recs) == 2)
+    ev2 = db.list_events(thread["id"])
+    check("approval_decided 事件已落", any(e["kind"] == "approval_decided" for e in ev2))
+    check("线程迁回 completed", db.get_thread(u["id"], thread["id"])["status"] == "completed")
+
+    # 再次提议同内容 → 审批通过但同 item+value 去重，不新增档案
+    thread_service.finish_turn(u["id"], thread["id"], "awaiting_approval",
+                               snapshot={"approval_id": appr["id"]})
+    appr2 = provider["create_approval"](entries, "重复")
+    thread_service.finish_turn(u["id"], thread["id"], "awaiting_approval",
+                               snapshot={"approval_id": appr2["id"]})
+    status2, _, recs2 = record_service.decide(u["id"], appr2["id"], "approve")
+    check("重复内容审批 ok", status2 == "ok")
+    check("同 item+value 去重不落库", len(recs2) == 0 and len(db.query_records(u["id"])) == 2)
+
+
+def test_provider_validation():
+    print("[5] 条目边界校验（LLM 输出边界）")
+    fresh_db()
+    u = new_user("dave")
+    thread = db.create_thread(u["id"], type_="record")
+    provider = record_service.make_provider(u["id"], thread["id"], "run-1", 1)
+
+    def expect_error(name, entries, summary="s"):
+        try:
+            provider["create_approval"](entries, summary)
+            raise AssertionError(f"FAIL: {name} 未抛错")
+        except ValueError:
+            PASSED.append(name)
+            print(f"  PASS {name}")
+
+    expect_error("空条目列表", [])
+    expect_error("非列表", {"item": "x"})
+    expect_error("条目缺 value", [{"item": "疾病史"}])
+    expect_error("非法 item 类别", [{"item": "血压", "value": "150"}])
+    expect_error("超长 value", [{"item": "其他", "value": "x" * 501}])
+    expect_error("超过条目上限", [{"item": "其他", "value": f"v{i}"}
+                                  for i in range(record_service.MAX_ITEMS + 1)])
+    check("校验失败不产生审批", db.list_pending_approvals(u["id"]) == [])
+
+
+def main():
+    test_approval_lifecycle()
+    test_reject_and_expiry()
+    test_isolation_and_query()
+    test_dedupe_and_provider_flow()
+    test_provider_validation()
+    print(f"\n全部通过: {len(PASSED)} 项")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,13 +1,14 @@
-"""SQLite 持久化层：用户账号（JWT 认证）+ 对话历史（按用户 id 隔离）+ 线程事件流。
+"""SQLite 持久化层：用户账号（JWT 认证）+ 对话历史（按用户 id 隔离）+ 线程事件流 + 审批与健康档案。
 
 标准库 sqlite3，WAL 模式，每请求独立连接（线程安全，配合 FastAPI sync 端点线程池）。
-DB 文件 backend/data/medical_assistant.db。五表：
+DB 文件 backend/data/medical_assistant.db。七表：
 conversations.client_id 列现存用户 id（旧 Cookie 匿名 id 数据已弃用）；
 消息核心字段进列，kind 相关的异构字段（points/note/sources/...）进 payload_json，
 fresh（打字机瞬时态）不落盘。删除会话级联删除其消息。
 threads/events（P0 新增）：Agent 任务执行层——线程状态机 + 不可变事件流。
 messages 继续做用户可见文本的展示层；threads/events 记录执行过程（状态、工具轨迹、审计）。
 threads.conv_id 仅关联不设外键：删除会话不删线程，执行记录作为审计留存。
+approvals/records（Batch C 新增）：审批协议（动作类操作先审批后执行）+ 健康档案条目。
 """
 
 import hashlib
@@ -83,6 +84,30 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_thread_seq ON events(thread_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(thread_id, run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_threads_user ON threads(user_id, updated_at);
+CREATE TABLE IF NOT EXISTS approvals (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL,
+    thread_id    TEXT NOT NULL,
+    turn         INTEGER NOT NULL,
+    action_type  TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    decided_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_user ON approvals(user_id, status);
+CREATE TABLE IF NOT EXISTS records (
+    id               TEXT PRIMARY KEY,
+    user_id          TEXT NOT NULL,
+    item             TEXT NOT NULL,
+    value            TEXT NOT NULL,
+    source_thread_id TEXT,
+    source_turn      INTEGER,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_records_user ON records(user_id, item);
 """
 
 
@@ -404,3 +429,124 @@ def list_events(thread_id: str, after_seq: int = 0, run_id: str = None) -> list:
     with _connect() as conn:
         rows = conn.execute(sql, args).fetchall()
         return [_event_to_dict(r) for r in rows]
+
+
+# ---------- 审批与健康档案（Batch C） ----------
+
+def _approval_to_dict(row: sqlite3.Row) -> dict:
+    """approvals 行 → 审批 dict（payload_json 还原 items 列表）。"""
+    payload = json.loads(row["payload_json"] or "{}")
+    return {
+        "id": row["id"], "user_id": row["user_id"], "thread_id": row["thread_id"],
+        "turn": row["turn"], "action_type": row["action_type"],
+        "items": payload.get("items", []), "summary": row["summary"],
+        "status": row["status"], "created_at": row["created_at"],
+        "expires_at": row["expires_at"], "decided_at": row["decided_at"],
+    }
+
+
+def create_approval(user_id: str, thread_id: str, turn: int, action_type: str,
+                    items: list, summary: str, ttl_ms: int) -> dict:
+    """创建待审批项（items 序列化进 payload_json），返回完整审批 dict。"""
+    aid = str(uuid.uuid4())
+    now = _now_ms()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO approvals (id, user_id, thread_id, turn, action_type, payload_json, "
+            "summary, status, created_at, expires_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, "
+            "'pending', ?, ?, NULL)",
+            (aid, user_id, thread_id, turn, action_type,
+             json.dumps({"items": items}, ensure_ascii=False), summary, now, now + ttl_ms),
+        )
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()
+    return _approval_to_dict(row)
+
+
+def get_approval(user_id: str, approval_id: str):
+    """取用户单个审批（含 items），不存在或不属于该用户返回 None。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id = ? AND user_id = ?", (approval_id, user_id)
+        ).fetchone()
+        return _approval_to_dict(row) if row else None
+
+
+def list_pending_approvals(user_id: str) -> list:
+    """列出用户待处理审批（惰性过期：读取时先把超时的置 expired）。"""
+    now = _now_ms()
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE approvals SET status = 'expired', decided_at = ? "
+            "WHERE user_id = ? AND status = 'pending' AND expires_at < ?",
+            (now, user_id, now),
+        )
+        rows = conn.execute(
+            "SELECT * FROM approvals WHERE user_id = ? AND status = 'pending' "
+            "ORDER BY created_at DESC", (user_id,)
+        ).fetchall()
+        return [_approval_to_dict(r) for r in rows]
+
+
+def decide_approval(user_id: str, approval_id: str, decision: str):
+    """审批决策（事务）：approve 同事务写入档案条目（同用户同 item+value 去重）。
+    返回 (状态, 审批, 本次新写入的 records)。状态: ok / conflict（已处理）/ expired / not_found。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id = ? AND user_id = ?", (approval_id, user_id)
+        ).fetchone()
+        if not row:
+            return "not_found", None, []
+        if row["status"] != "pending":
+            status = "expired" if row["status"] == "expired" else "conflict"
+            return status, _approval_to_dict(row), []
+        now = _now_ms()
+        if row["expires_at"] < now:
+            conn.execute(
+                "UPDATE approvals SET status = 'expired', decided_at = ? WHERE id = ?",
+                (now, approval_id),
+            )
+            fresh = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            return "expired", _approval_to_dict(fresh), []
+        new_status = "approved" if decision == "approve" else "rejected"
+        conn.execute(
+            "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?",
+            (new_status, now, approval_id),
+        )
+        records = []
+        if decision == "approve":
+            items = json.loads(row["payload_json"] or "{}").get("items", [])
+            for e in items:
+                dup = conn.execute(
+                    "SELECT 1 FROM records WHERE user_id = ? AND item = ? AND value = ?",
+                    (user_id, e["item"], e["value"]),
+                ).fetchone()
+                if dup:
+                    continue
+                rid = str(uuid.uuid4())
+                conn.execute(
+                    "INSERT INTO records (id, user_id, item, value, source_thread_id, "
+                    "source_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (rid, user_id, e["item"], e["value"], row["thread_id"], row["turn"], now),
+                )
+                records.append({
+                    "id": rid, "item": e["item"], "value": e["value"],
+                    "source_thread_id": row["thread_id"], "source_turn": row["turn"],
+                    "created_at": now,
+                })
+        fresh = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        return "ok", _approval_to_dict(fresh), records
+
+
+def query_records(user_id: str, keyword: str = None, limit: int = 20) -> list:
+    """按关键词模糊查询用户档案条目（item/value 任一命中；keyword 为空返回全部）。"""
+    sql = "SELECT id, item, value, source_thread_id, source_turn, created_at FROM records WHERE user_id = ?"
+    args = [user_id]
+    if keyword:
+        sql += " AND (item LIKE ? OR value LIKE ?)"
+        args += [f"%{keyword}%", f"%{keyword}%"]
+    sql += " ORDER BY created_at, rowid LIMIT ?"
+    args.append(limit)
+    with _connect() as conn:
+        rows = conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]

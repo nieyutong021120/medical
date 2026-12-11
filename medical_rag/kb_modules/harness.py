@@ -31,6 +31,10 @@ class RunContext:
     rewritten: str = ""                          # 检索用的规范查询
     clarification: str = ""                      # 澄清问题文本
     reject_reason: str = ""                      # 拒答原因
+    record_entries: list = field(default_factory=list)  # 档案查询命中的条目（Batch C）
+    record_queried: bool = False                 # 本轮是否已查询过档案
+    proposal: dict = None                        # 档案写入审批（propose_record_write 产出）
+    record_provider: dict = None                 # per-request 档案工具回调（查询/建审批）
 
 
 @dataclass
@@ -42,11 +46,17 @@ class ToolResult:
 
 @dataclass
 class Tool:
-    """工具定义（无状态）。build(ctx) 生成绑定实例：显式参数签名的函数，执行结果写 ctx、返回观察文本。"""
+    """工具定义（无状态）。build(ctx) 生成绑定实例：显式参数签名的函数，执行结果写 ctx、返回观察文本。
+
+    terminal=True 的工具执行成功后循环立即终结；action 为对应的终结动作名，
+    valid(ctx) 校验载荷有效性（如澄清问题非空），无效则不终结、继续循环。
+    """
     name: str
     description: str                                  # 喂给 LLM 的工具说明（docstring）
-    terminal: bool                                    # True = 执行成功且载荷有效后循环立即终结（clarify/reject）
+    terminal: bool                                    # True = 执行成功且载荷有效后循环立即终结（clarify/reject/propose）
     build: Callable[[RunContext], Callable]           # build(ctx) -> fn(**显式签名参数) -> str
+    action: str = ""                                  # 终结动作名（terminal 工具必填）
+    valid: Callable[[RunContext], bool] = None        # 载荷有效性校验（None = 恒有效）
 
 
 class ToolRegistry:

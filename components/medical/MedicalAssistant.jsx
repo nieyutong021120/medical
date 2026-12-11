@@ -14,7 +14,7 @@ import SourceDrawer from "./SourceDrawer.jsx";
 import AuthPanel from "./AuthPanel.jsx";
 import { ASSISTANT, FALLBACK_STATS } from "../../data/medicalKnowledge.js";
 // 旧：import { askBackend, askBackendStream, fetchHealth }（askBackend 为 SSE 失败回退，已弃用）
-import { askBackendStream, fetchHealth } from "../../lib/medicalApi.js";
+import { askBackendStream, fetchHealth, decideApproval as apiDecideApproval } from "../../lib/medicalApi.js";
 import { API_BASE } from "../../lib/config.js";
 import { getToken, fetchMe, logout as authLogout } from "../../lib/auth.js";
 import {
@@ -26,10 +26,10 @@ import {
 let localSeq = 0;
 const tmpId = () => `local-${++localSeq}`;
 
-// 功能入口（前端选择功能，后端按功能模板决策）：Batch A 问询已上线
+// 功能入口（前端选择功能，后端按功能模板决策）：Batch A 问询、Batch C 档案已上线
 const FEATURES = {
   inquiry: { title: "健康问询", hint: "建议描述：症状、部位、持续时间、伴随症状" },
-  record: { title: "健康档案管理", hint: "" },
+  record: { title: "健康档案管理", hint: "告诉我病史、用药、过敏史等信息，或询问档案中已有的内容" },
   medication: { title: "用药提醒", hint: "" },
 };
 
@@ -182,9 +182,9 @@ export default function MedicalAssistant() {
     setSideOpen(false);
   }, []);
 
-  // 功能入口选择：问询已上线，档案/用药提示即将上线
+  // 功能入口选择：问询/档案已上线，用药提醒提示即将上线
   const selectFeature = useCallback((f) => {
-    if (f === "inquiry") {
+    if (f === "inquiry" || f === "record") {
       setFeature(f);
       setView("chat");
       setSideOpen(false);
@@ -268,13 +268,16 @@ export default function MedicalAssistant() {
     let botMsg = null;
     const insertBot = (meta) => {
       botMsg = {
-        id: botId, role: "assistant", kind: "rag", ts: Date.now(),
+        id: botId, role: "assistant", ts: Date.now(),
         text: "", streaming: true, fresh: false,
         sources: meta.sources || [],
         department: meta.department || "",
         related_diseases: meta.related_diseases || [],
         note: meta.disclaimer || "",
         route: meta.route,
+        // 档案写入申请：渲染确认卡片（同意/拒绝），不渲染溯源
+        approval: meta.approval || null,
+        kind: meta.approval ? "approval" : "rag",
         // 多轮指代消解后的查询（与原问不同才展示"已理解为"）
         rewrittenQuery: meta.rewritten_query && meta.rewritten_query !== text ? meta.rewritten_query : "",
       };
@@ -321,9 +324,11 @@ export default function MedicalAssistant() {
       // 工具事件 → 状态行文案（transient，meta 到达即清除，不写入消息/数据库）
       onTool: (ev) => setToolStatus(
         ev.name === "search_medical_qa" ? "正在检索知识库…"
-          : ev.name === "ask_clarification" ? "正在整理澄清问题…"
-            : ev.name === "reject" ? "正在判断问题范围…"
-              : "正在分析问题…"
+          : ev.name === "query_record" ? "正在查询健康档案…"
+            : ev.name === "propose_record_write" ? "正在整理档案条目…"
+              : ev.name === "ask_clarification" ? "正在整理澄清问题…"
+                : ev.name === "reject" ? "正在判断问题范围…"
+                  : "正在分析问题…"
       ),
       onMeta: (meta) => { metaSeen = true; setPending(false); setToolStatus(""); insertBot(meta); },
       onDelta: (_d, full) => patchMsg(convId, botId, (m) => ({ ...m, text: full })),
@@ -352,6 +357,30 @@ export default function MedicalAssistant() {
       messages: c.messages.map((m) => (m.id === msgId ? { ...m, fresh: false } : m)),
     })));
   }, []);
+
+  // 档案写入审批决策：approve 后端同事务落档案；409（重复决策/过期）时卡片标记失效
+  const decideApproval = useCallback(async (msgId, approvalId, decision) => {
+    try {
+      const res = await apiDecideApproval(approvalId, decision);
+      const items = res.records || [];
+      const text = decision === "approve"
+        ? `已写入档案 ${items.length} 条：${items.map((r) => `${r.item}「${r.value}」`).join("、")}`
+        : "已取消本次写入，档案未变更。";
+      patchMsg(activeId, msgId, (m) => ({ ...m, approval: res.approval, decisionText: text }));
+      showToast(decision === "approve" ? "已写入健康档案" : "已拒绝写入");
+    } catch (err) {
+      if (err && err.status === 409) {
+        patchMsg(activeId, msgId, (m) => ({
+          ...m,
+          approval: { ...(m.approval || {}), status: "stale" },
+          decisionText: "该申请已处理或已过期，档案未变更。",
+        }));
+        showToast("该申请已处理或已过期");
+      } else {
+        showToast("操作失败，请稍后重试");
+      }
+    }
+  }, [activeId, patchMsg, showToast]);
 
   const feedback = useCallback((msgId, val) => {
     const msg = conversations.flatMap((c) => c.messages).find((m) => m.id === msgId);
@@ -461,6 +490,7 @@ export default function MedicalAssistant() {
             onOpenSource={openEntry}
             onAsk={askFromAnywhere}
             onRevealed={markRevealed}
+            onDecide={decideApproval}
           />
         ) : (
           <KnowledgePanel onOpenEntry={openEntry} onAsk={askFromAnywhere} stats={stats} />

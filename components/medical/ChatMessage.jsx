@@ -14,7 +14,38 @@ function fmtTime(ts) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onAsk, onRevealed, onStream }) {
+// 档案写入审批卡片（Batch C）：pending 显示同意/拒绝按钮；已决策显示结果文案
+function ApprovalCard({ approval, decisionText, onDecide }) {
+  const status = approval.status || "pending";
+  const pending = status === "pending";
+  const statusText = pending ? ""
+    : status === "approved" ? " · 已同意"
+      : status === "rejected" ? " · 已拒绝" : " · 已失效";
+  return (
+    <div className={"approval-card" + (pending ? "" : " settled")}>
+      <div className="approval-head"><Icon.shield /> 档案写入申请{statusText}</div>
+      <ul className="approval-items">
+        {(approval.items || []).map((e, i) => (
+          <li key={i}>
+            <span className="approval-item-type">{e.item}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{e.value}</span>
+          </li>
+        ))}
+      </ul>
+      {pending ? (
+        <div className="approval-actions">
+          <button className="approval-btn ok" onClick={() => onDecide("approve")}><Icon.check /> 同意写入</button>
+          <button className="approval-btn no" onClick={() => onDecide("reject")}>拒绝</button>
+          <span className="approval-hint">24 小时内未处理将自动失效</span>
+        </div>
+      ) : (
+        decisionText && <p className="approval-result">{decisionText}</p>
+      )}
+    </div>
+  );
+}
+
+export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onAsk, onRevealed, onStream, onDecide }) {
   const cardRef = useRef(null);
   const isBot = msg.role === "assistant";
   const typing = isBot && msg.fresh;
@@ -78,6 +109,42 @@ export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onA
           <div className="mt-2 flex items-center gap-1 pl-0.5">
             <span className="ml-auto pr-1 text-[11px] text-fg-muted">{fmtTime(msg.ts)}</span>
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 档案写入申请消息：固定引导文案 + 审批确认卡片（同意/拒绝；决策后显示结果）
+  if (msg.kind === "approval") {
+    const revealed = shown >= (msg.text || "").length && !msg.streaming;
+    return (
+      <div className="flex gap-3" ref={cardRef}>
+        <div className="bot-avatar"><Icon.bot /></div>
+        <div className="min-w-0 flex-1">
+          <div className="bubble-bot">
+            <p className="text-[14.5px] [overflow-wrap:anywhere] [white-space:pre-line]">
+              {(msg.text || "").slice(0, shown)}
+              {!revealed ? <span className="caret" /> : null}
+            </p>
+            {msg.approval && (
+              <ApprovalCard
+                approval={msg.approval}
+                decisionText={msg.decisionText}
+                onDecide={(d) => onDecide(msg.id, msg.approval.id, d)}
+              />
+            )}
+            {revealed && msg.note && (
+              <div className="bot-note">
+                <Icon.info /> <span>{msg.note}</span>
+              </div>
+            )}
+          </div>
+          {revealed && (
+            <div className="mt-2 flex items-center gap-1 pl-0.5">
+              <button className="action-btn" onClick={() => onCopy(msg)}><Icon.copy /> 复制</button>
+              <span className="ml-auto pr-1 text-[11px] text-fg-muted">{fmtTime(msg.ts)}</span>
+            </div>
+          )}
         </div>
       </div>
     );

@@ -44,10 +44,10 @@ def begin_turn(user_id: str, thread_id: str, run_id: str, question: str) -> int:
 
 
 def finish_turn(user_id: str, thread_id: str, status: str, snapshot: dict = None) -> bool:
-    """轮次终态迁移。waiting_input 必须带快照（追问内容等），其余状态清空快照。"""
+    """轮次终态迁移。waiting_input（追问）/ awaiting_approval（待审批）保留快照，其余状态清空。"""
     return db.update_thread_status(
         user_id, thread_id, status,
-        snapshot if status == "waiting_input" else None,
+        snapshot if status in ("waiting_input", "awaiting_approval") else None,
     )
 
 

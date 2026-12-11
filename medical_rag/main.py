@@ -26,7 +26,10 @@ from kb_modules import (
     GenerationModule,
 )
 from kb_modules.harness import ToolRegistry
-from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_inquiry_tools
+from kb_modules.agent_loop import (
+    AgentLoop, FEATURE_SPECS, register_inquiry_tools, register_record_tools,
+    RECORD_GUIDE_ANSWER, RECORD_PROPOSAL_TEXT, RECORD_REJECT_ANSWER, format_record_answer,
+)
 
 load_dotenv()
 
@@ -120,9 +123,11 @@ class MedicalSystem:
         self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
 
         # 循环与工具（Batch A）：Harness 工具注册表 + 决策-执行-反馈循环引擎，
-        # 按功能模板驱动（问询 = 快速问答/澄清反问/越界拒答），功能由前端入口选择
+        # 按功能模板驱动（问询 = 快速问答/澄清反问/越界拒答；档案 = 写入提议/查询/澄清/拒答），
+        # 功能由前端入口选择；档案工具回调（查询/建审批）由后端 per-request 注入
         self.harness = ToolRegistry()
         register_inquiry_tools(self.harness, self.retrieval, default_top_k=self.config.top_k)
+        register_record_tools(self.harness)
         self.loop = AgentLoop(
             self.harness,
             model_name=self.config.llm_model,
@@ -178,20 +183,25 @@ class MedicalSystem:
         sink({"kind": kind, "text": text, "payload": payload})
 
     def _run_feature_loop(self, feature: str, question: str, history=None,
-                          sink=None, prior_clarification=None):
+                          sink=None, prior_clarification=None, record_provider=None):
         """
         功能决策-执行循环（生成器）：
           途中 yield {"_event":"tool",…}（工具轨迹，供 SSE 透传；sink 已落库）
-          末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason}
+          末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason,
+                      proposal, record_entries}
         feature：功能名（对应前端入口与 threads.type），未注册回退 inquiry。
-        终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术。
+        终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术 |
+          propose_record→record_proposal（档案写入申请）| record_answer/record_guide→档案作答/引导。
         调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3。
         sink：事件回调（decision/tool_call/terminate 落线程事件流）。
+        record_provider：档案工具 per-request 回调（查询/建审批），仅 record 功能使用。
         """
         spec = FEATURE_SPECS.get(feature) or FEATURE_SPECS["inquiry"]
         result = None
         for ev in self.loop.run(spec, question, history,
-                                prior_clarification=prior_clarification, sink=sink):
+                                prior_clarification=prior_clarification, sink=sink,
+                                ctx_extra={"record_provider": record_provider}
+                                if record_provider else None):
             if ev.get("_event") == "loop_result":
                 result = ev
             else:
@@ -213,6 +223,21 @@ class MedicalSystem:
                    "clarification": result["clarification"] or FALLBACK_CLARIFY,
                    "reject_reason": ""}
             return
+        if action == "propose_record":
+            # 档案写入申请已创建（审批由后端 approvals 表承载），前端渲染确认卡片
+            yield {"_event": "prep", "route": "record_proposal", "chunks": [],
+                   "rewritten": question, "clarification": "", "reject_reason": "",
+                   "proposal": result.get("proposal") or {}}
+            return
+        if action == "record_answer":
+            yield {"_event": "prep", "route": "record_answer", "chunks": [],
+                   "rewritten": question, "clarification": "", "reject_reason": "",
+                   "record_entries": result.get("record_entries") or []}
+            return
+        if action == "record_guide":
+            yield {"_event": "prep", "route": "record_guide", "chunks": [],
+                   "rewritten": question, "clarification": "", "reject_reason": ""}
+            return
         # reject：越界/能力边界拒答
         logger.info(f"功能 '{feature}' 决策拒答: {result['reject_reason'] or '（无原因）'}")
         yield {"_event": "prep", "route": "out_of_scope", "chunks": [],
@@ -220,27 +245,46 @@ class MedicalSystem:
                "reject_reason": result["reject_reason"]}
 
     def ask_with_sources(self, question: str, history=None, event_sink=None,
-                         prior_clarification=None, feature: str = "inquiry") -> dict:
-        """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query}
+                         prior_clarification=None, feature: str = "inquiry",
+                         record_provider=None) -> dict:
+        """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query, approval}
         event_sink：事件回调（后端写线程事件流）；prior_clarification：上一轮追问内容；
-        feature：功能名（前端入口选择，对应功能模板与 threads.type）。"""
+        feature：功能名（前端入口选择，对应功能模板与 threads.type）；
+        record_provider：档案功能 per-request 工具回调。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
             raise ValueError("请先构建知识库")
 
         # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
-                                         prior_clarification=prior_clarification):
+                                         prior_clarification=prior_clarification,
+                                         record_provider=record_provider):
             if ev.get("_event") == "prep":
                 prep = ev  # 非流式接口丢弃 tool 轨迹事件（事件已由 sink 记录）
         route, chunks, rewritten = prep["route"], prep["chunks"], prep["rewritten"]
         self._emit(event_sink, "meta", route=route, rewritten_query=rewritten)
         if route == 'out_of_scope':
-            return {"route": route, "answer": _reject_answer(prep["reject_reason"]), "sources": [],
+            answer = (RECORD_REJECT_ANSWER if feature == "record"
+                      else _reject_answer(prep["reject_reason"]))
+            return {"route": route, "answer": answer, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
         if route == 'clarify':
             self._emit(event_sink, "clarify", text=prep["clarification"])
             return {"route": route, "answer": prep["clarification"], "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": question}
+        if route == 'record_proposal':
+            # 档案写入申请：回答为固定引导文案，审批信息随 approval 字段返回（前端渲染确认卡片）
+            self._emit(event_sink, "proposal", text=RECORD_PROPOSAL_TEXT,
+                       approval_id=prep["proposal"].get("id"))
+            return {"route": route, "answer": RECORD_PROPOSAL_TEXT, "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": question,
+                    "approval": prep["proposal"]}
+        if route == 'record_answer':
+            return {"route": route, "answer": format_record_answer(prep["record_entries"]),
+                    "sources": [], "department": "", "related_diseases": [],
+                    "rewritten_query": question}
+        if route == 'record_guide':
+            return {"route": route, "answer": RECORD_GUIDE_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
         if not self._evidence_confident(chunks):
             return {"route": "no_match", "answer": NO_MATCH_ANSWER, "sources": [],
@@ -269,9 +313,10 @@ class MedicalSystem:
         }
 
     def ask_stream(self, question: str, history=None, prior_clarification=None,
-                   feature: str = "inquiry", event_sink=None):
+                   feature: str = "inquiry", event_sink=None, record_provider=None):
         """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)
-        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名。
+        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名；
+        record_provider：档案功能 per-request 工具回调（审批信息随 meta.approval 返回）。
         事件写库：tool 事件由后端从 yield 的片段记录；event_sink 只落 decision/terminate 类
         事件（后端过滤 tool_call 避免双写）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
@@ -280,7 +325,8 @@ class MedicalSystem:
         # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
-                                         prior_clarification=prior_clarification):
+                                         prior_clarification=prior_clarification,
+                                         record_provider=record_provider):
             if ev.get("_event") == "prep":
                 prep = ev
             else:
@@ -289,12 +335,28 @@ class MedicalSystem:
         if route == 'out_of_scope':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question}
-            yield _reject_answer(prep["reject_reason"])
+            yield (RECORD_REJECT_ANSWER if feature == "record"
+                   else _reject_answer(prep["reject_reason"]))
             return
         if route == 'clarify':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question}
             yield prep["clarification"]
+            return
+        if route == 'record_proposal':
+            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
+                   "rewritten_query": question, "approval": prep["proposal"]}
+            yield RECORD_PROPOSAL_TEXT
+            return
+        if route == 'record_answer':
+            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
+                   "rewritten_query": question}
+            yield format_record_answer(prep["record_entries"])
+            return
+        if route == 'record_guide':
+            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
+                   "rewritten_query": question}
+            yield RECORD_GUIDE_ANSWER
             return
         if not self._evidence_confident(chunks):
             yield {"route": "no_match", "sources": [], "department": "", "related_diseases": [],

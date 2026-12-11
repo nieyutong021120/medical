@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from ..schemas.ask import AskIn
-from ..services import conversation_service, rag_service, thread_service
+from ..services import conversation_service, rag_service, record_service, thread_service
 from .deps import current_user
 
 logger = logging.getLogger("medical-backend")
@@ -40,6 +40,9 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     prior = thread_service.prior_clarification(thread)
     run_id = thread_service.uid()
     turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
+    # 档案功能：per-request 档案工具回调（查询/建审批），由工具层注入决策循环
+    provider = (record_service.make_provider(_user["id"], thread_id, run_id, turn)
+                if body.feature == "record" else None)
 
     def sink(ev):
         thread_service.record_event(thread_id, run_id, turn,
@@ -49,7 +52,7 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
         # 旧：result = system.ask_with_sources(question)（单轮，无历史）
         result = system.ask_with_sources(question, history=history,
                                          event_sink=sink, prior_clarification=prior,
-                                         feature=body.feature)
+                                         feature=body.feature, record_provider=provider)
     except Exception as e:  # LLM/检索异常统一转为 500，前端展示错误气泡
         logger.exception("问答失败")
         thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
@@ -60,6 +63,10 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     if result["route"] == "clarify":
         thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
                                    snapshot={"clarification": result["answer"]})
+    elif result["route"] == "record_proposal":
+        # 档案写入申请已生成：线程挂起等待审批（approval_decided 后由审批接口迁回 completed）
+        thread_service.finish_turn(_user["id"], thread_id, "awaiting_approval",
+                                   snapshot={"approval_id": result["approval"]["id"]})
     else:
         thread_service.finish_turn(_user["id"], thread_id, "completed")
     return {
@@ -69,6 +76,7 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
         "related_diseases": result["related_diseases"],
         "route": result["route"],
         "rewritten_query": result["rewritten_query"],
+        "approval": result.get("approval"),
         "disclaimer": rag_service.DISCLAIMER,
     }
 
@@ -92,7 +100,10 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
         run_id = thread_service.uid()
         turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
         route = None
+        approval = None
         answer_parts = []
+        provider = (record_service.make_provider(_user["id"], thread_id, run_id, turn)
+                    if body.feature == "record" else None)
 
         def sink(ev):
             # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写
@@ -105,12 +116,14 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
         try:
             # 旧：for piece in system.ask_stream(question)（单轮，无历史）
             for piece in system.ask_stream(question, history=history, prior_clarification=prior,
-                                           feature=body.feature, event_sink=sink):
+                                           feature=body.feature, event_sink=sink,
+                                           record_provider=provider):
                 if isinstance(piece, dict):
                     # 旧：所有 dict 一律按 meta 发送；阶段二引擎可 yield {"_event":"tool",…}
                     event = piece.pop("_event", "meta")
                     if event == "meta":
                         route = piece.get("route")
+                        approval = piece.get("approval")
                         seq = thread_service.record_event(
                             thread_id, run_id, turn, "meta", payload=piece)["seq"]
                         yield _sse("meta", {**piece, "disclaimer": rag_service.DISCLAIMER}, seq)
@@ -128,6 +141,10 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
                 thread_service.record_event(thread_id, run_id, turn, "clarify", text=answer)
                 thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
                                            snapshot={"clarification": answer})
+            elif route == "record_proposal" and approval:
+                # 档案写入申请：挂起等待审批，决策后由审批接口迁回 completed
+                thread_service.finish_turn(_user["id"], thread_id, "awaiting_approval",
+                                           snapshot={"approval_id": approval["id"]})
             else:
                 thread_service.finish_turn(_user["id"], thread_id, "completed")
             seq = thread_service.record_event(

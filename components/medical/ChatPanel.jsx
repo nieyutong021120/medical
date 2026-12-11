@@ -64,7 +64,7 @@ function Welcome({ onAsk, stats }) {
 
 export default function ChatPanel({
   messages, pending, toolStatus, stats, hint, onSend,
-  onCopy, onFeedback, onOpenSource, onAsk, onRevealed,
+  onCopy, onFeedback, onOpenSource, onAsk, onRevealed, onDecide,
 }) {
   const scrollRef = useRef(null);
   const taRef = useRef(null);
@@ -109,6 +109,7 @@ export default function ChatPanel({
                 onAsk={onAsk}
                 onRevealed={onRevealed}
                 onStream={() => scrollToBottom(false)}
+                onDecide={onDecide}
               />
             ))}
             {pending && (

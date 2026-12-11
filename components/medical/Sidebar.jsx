@@ -51,7 +51,7 @@ export default function Sidebar({
         <Icon.plus /> 新建对话
       </button>
 
-      {/* 四个功能入口（前端选择功能，后端按功能模板决策）：问询可用，其余即将上线 */}
+      {/* 四个功能入口（前端选择功能，后端按功能模板决策）：问询/档案可用，用药即将上线 */}
       <nav className="flex flex-col gap-1">
         <button
           className={"side-nav-item" + (view === "chat" && feature === "inquiry" ? " active" : "")}
@@ -59,9 +59,11 @@ export default function Sidebar({
         >
           <Icon.chat /> 健康问询
         </button>
-        <button className="side-nav-item" onClick={() => onFeature("record")}>
+        <button
+          className={"side-nav-item" + (view === "chat" && feature === "record" ? " active" : "")}
+          onClick={() => onFeature("record")}
+        >
           <Icon.heart /> 健康档案管理
-          <span className="soon-badge">即将上线</span>
         </button>
         <button className="side-nav-item" onClick={() => onFeature("medication")}>
           <Icon.pill /> 用药提醒

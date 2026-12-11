@@ -1,0 +1,60 @@
+{"id": 401, "tag": "单条病史", "type": "propose", "question": "我有高血压。", "expected_entries": [{"item": "疾病史", "value": "高血压"}]}
+{"id": 402, "tag": "单条用药", "type": "propose", "question": "我每天吃一片阿司匹林。", "expected_entries": [{"item": "用药", "value": "每天吃一片阿司匹林"}]}
+{"id": 403, "tag": "病史+用药", "type": "propose", "question": "我有高血压，平时吃氨氯地平。", "expected_entries": [{"item": "疾病史", "value": "高血压"}, {"item": "用药", "value": "氨氯地平"}]}
+{"id": 404, "tag": "过敏史", "type": "propose", "question": "我对青霉素过敏。", "expected_entries": [{"item": "过敏史", "value": "青霉素"}]}
+{"id": 405, "tag": "否认病史", "type": "propose", "question": "我没有糖尿病。", "expected_entries": [{"item": "疾病史", "value": "没有糖尿病"}]}
+{"id": 406, "tag": "血压数值", "type": "propose", "question": "我血压150/95。", "expected_entries": [{"item": "疾病史", "value": "血压150/95"}]}
+{"id": 407, "tag": "血糖数值", "type": "propose", "question": "我空腹血糖6.8。", "expected_entries": [{"item": "疾病史", "value": "空腹血糖6.8"}]}
+{"id": 408, "tag": "手术史", "type": "propose", "question": "我三年前做过阑尾炎手术。", "expected_entries": [{"item": "手术史", "value": "三年前做过阑尾炎手术"}]}
+{"id": 409, "tag": "家族史", "type": "propose", "question": "我爸有糖尿病。", "expected_entries": [{"item": "家族史", "value": "我爸有糖尿病"}]}
+{"id": 410, "tag": "生活习惯", "type": "propose", "question": "我每天抽一包烟。", "expected_entries": [{"item": "生活习惯", "value": "每天抽一包烟"}]}
+{"id": 411, "tag": "三条混合", "type": "propose", "question": "我有冠心病，对阿司匹林过敏，还做过胆囊切除手术。", "expected_entries": [{"item": "疾病史", "value": "冠心病"}, {"item": "过敏史", "value": "阿司匹林"}, {"item": "手术史", "value": "胆囊切除手术"}]}
+{"id": 412, "tag": "用药剂量", "type": "propose", "question": "我在吃二甲双胍，早晚各一片。", "expected_entries": [{"item": "用药", "value": "二甲双胍，早晚各一片"}]}
+{"id": 413, "tag": "哮喘病史", "type": "propose", "question": "我有哮喘病史。", "expected_entries": [{"item": "疾病史", "value": "哮喘"}]}
+{"id": 414, "tag": "复杂混合", "type": "propose", "question": "我有高血压和糖尿病，吃着二甲双胍和氨氯地平，还对青霉素过敏。", "expected_entries": [{"item": "疾病史", "value": "高血压"}, {"item": "疾病史", "value": "糖尿病"}, {"item": "用药", "value": "二甲双胍"}, {"item": "用药", "value": "氨氯地平"}, {"item": "过敏史", "value": "青霉素"}]}
+{"id": 415, "tag": "指标偏高", "type": "propose", "question": "我胆固醇偏高。", "expected_entries": [{"item": "疾病史", "value": "胆固醇偏高"}]}
+{"id": 416, "tag": "睡眠情况", "type": "propose", "question": "我最近失眠比较严重。", "expected_entries": [{"item": "生活习惯", "value": "失眠"}]}
+{"id": 417, "tag": "体重", "type": "propose", "question": "我体重85公斤。", "expected_entries": [{"item": "其他", "value": "体重85公斤"}]}
+{"id": 418, "tag": "疫苗接种", "type": "propose", "question": "我打过乙肝疫苗。", "expected_entries": [{"item": "其他", "value": "打过乙肝疫苗"}]}
+{"id": 419, "tag": "妊娠状态", "type": "propose", "question": "我怀孕三个月了。", "expected_entries": [{"item": "其他", "value": "怀孕三个月"}]}
+{"id": 420, "tag": "多轮补充用药", "type": "propose", "question": "对了，我还在吃阿司匹林。", "history": [{"role": "user", "text": "我有高血压"}, {"role": "assistant", "text": "请确认是否将以下内容写入您的健康档案："}], "expected_entries": [{"item": "用药", "value": "阿司匹林"}]}
+{"id": 421, "tag": "多轮补充病史", "type": "propose", "question": "另外我还有哮喘。", "history": [{"role": "user", "text": "我对青霉素过敏"}, {"role": "assistant", "text": "请确认是否将以下内容写入您的健康档案："}], "expected_entries": [{"item": "疾病史", "value": "哮喘"}]}
+{"id": 422, "tag": "多轮补充剂量", "type": "propose", "question": "记一下，我每天吃一片阿托伐他汀。", "history": [{"role": "user", "text": "我有高血压"}, {"role": "assistant", "text": "请确认是否将以下内容写入您的健康档案："}], "expected_entries": [{"item": "用药", "value": "每天吃一片阿托伐他汀"}]}
+{"id": 423, "tag": "支架手术", "type": "propose", "question": "我心脏不太好，前年放过支架。", "expected_entries": [{"item": "疾病史", "value": "心脏不太好"}, {"item": "手术史", "value": "前年放过支架"}]}
+{"id": 424, "tag": "痛风+饮酒", "type": "propose", "question": "我有痛风，平时喝啤酒比较多。", "expected_entries": [{"item": "疾病史", "value": "痛风"}, {"item": "生活习惯", "value": "喝啤酒比较多"}]}
+{"id": 425, "tag": "精神类用药", "type": "propose", "question": "我在吃舍曲林，一天一次。", "expected_entries": [{"item": "用药", "value": "舍曲林，一天一次"}]}
+{"id": 426, "tag": "甲减+用药", "type": "propose", "question": "我甲状腺功能减退，吃优甲乐。", "expected_entries": [{"item": "疾病史", "value": "甲状腺功能减退"}, {"item": "用药", "value": "优甲乐"}]}
+{"id": 427, "tag": "食物过敏", "type": "propose", "question": "我对花生和海鲜都过敏。", "expected_entries": [{"item": "过敏史", "value": "花生和海鲜"}]}
+{"id": 428, "tag": "健康声明", "type": "propose", "question": "我身体一直很好，没有慢性病。", "expected_entries": [{"item": "疾病史", "value": "没有慢性病"}]}
+{"id": 429, "tag": "吸烟史", "type": "propose", "question": "我吸烟二十年了，一天两包。", "expected_entries": [{"item": "生活习惯", "value": "吸烟二十年，一天两包"}]}
+{"id": 430, "tag": "血压+心率", "type": "propose", "question": "今天测了血压128/82，心率76。", "expected_entries": [{"item": "疾病史", "value": "血压128/82"}, {"item": "其他", "value": "心率76"}]}
+{"id": 431, "tag": "不适描述", "type": "clarify", "question": "我最近身体不太舒服。"}
+{"id": 432, "tag": "用药不详", "type": "clarify", "question": "我在吃药。"}
+{"id": 433, "tag": "过敏不详", "type": "clarify", "question": "我对有些药过敏。"}
+{"id": 434, "tag": "慢病不详", "type": "clarify", "question": "我有慢性病。"}
+{"id": 435, "tag": "血压数值缺失", "type": "clarify", "question": "我血压有点高。"}
+{"id": 436, "tag": "家族史不详", "type": "clarify", "question": "我爸身体也不太好。"}
+{"id": 437, "tag": "药物反应不详", "type": "clarify", "question": "我吃药会有不良反应。"}
+{"id": 438, "tag": "指标不详", "type": "clarify", "question": "我最近有个指标有点高。"}
+{"id": 439, "tag": "咨询治疗", "type": "reject", "question": "高血压怎么治？"}
+{"id": 440, "tag": "咨询症状", "type": "reject", "question": "我头疼得厉害，怎么办？"}
+{"id": 441, "tag": "咨询用药", "type": "reject", "question": "感冒了吃什么药好得快？"}
+{"id": 442, "tag": "咨询副作用", "type": "reject", "question": "阿莫西林的副作用大吗？"}
+{"id": 443, "tag": "闲聊天气", "type": "reject", "question": "今天天气怎么样？"}
+{"id": 444, "tag": "闲聊写诗", "type": "reject", "question": "帮我写一首诗。"}
+{"id": 445, "tag": "闲聊身份", "type": "reject", "question": "你叫什么名字？"}
+{"id": 446, "tag": "用药查询", "type": "answer", "question": "我在吃什么药？", "seed_records": [{"item": "用药", "value": "阿司匹林 每天一次"}], "expected_values": ["阿司匹林"]}
+{"id": 447, "tag": "过敏查询", "type": "answer", "question": "我有什么过敏史？", "seed_records": [{"item": "过敏史", "value": "青霉素"}], "expected_values": ["青霉素"]}
+{"id": 448, "tag": "病史查询", "type": "answer", "question": "我有哪些病史？", "seed_records": [{"item": "疾病史", "value": "高血压"}, {"item": "疾病史", "value": "冠心病"}], "expected_values": ["高血压", "冠心病"]}
+{"id": 449, "tag": "用药多值", "type": "answer", "question": "我正在吃哪些药？", "seed_records": [{"item": "用药", "value": "二甲双胍 早晚各一片"}, {"item": "用药", "value": "阿司匹林"}], "expected_values": ["二甲双胍", "阿司匹林"]}
+{"id": 450, "tag": "手术查询", "type": "answer", "question": "我做过什么手术？", "seed_records": [{"item": "手术史", "value": "三年前胆囊切除"}], "expected_values": ["胆囊切除"]}
+{"id": 451, "tag": "家族史查询", "type": "answer", "question": "我家里人有糖尿病吗？", "seed_records": [{"item": "家族史", "value": "父亲糖尿病"}], "expected_values": ["父亲糖尿病"]}
+{"id": 452, "tag": "指代+用药", "type": "answer", "question": "我血压高，吃的什么药来着？", "seed_records": [{"item": "疾病史", "value": "高血压"}, {"item": "用药", "value": "氨氯地平"}], "expected_values": ["氨氯地平"], "unexpected_values": ["高血压"]}
+{"id": 453, "tag": "生活习惯查询", "type": "answer", "question": "我的生活习惯有哪些记录？", "seed_records": [{"item": "生活习惯", "value": "吸烟 一天一包"}], "expected_values": ["吸烟"]}
+{"id": 454, "tag": "过敏多值", "type": "answer", "question": "我过敏的东西都有哪些？", "seed_records": [{"item": "过敏史", "value": "青霉素"}, {"item": "过敏史", "value": "花粉"}], "expected_values": ["青霉素", "花粉"]}
+{"id": 455, "tag": "疾病确认", "type": "answer", "question": "我有糖尿病吗？", "seed_records": [{"item": "疾病史", "value": "糖尿病"}], "expected_values": ["糖尿病"]}
+{"id": 456, "tag": "剂量查询", "type": "answer", "question": "优甲乐我每天吃几片？", "seed_records": [{"item": "用药", "value": "优甲乐 每天一片"}], "expected_values": ["优甲乐"]}
+{"id": 457, "tag": "病名查询", "type": "answer", "question": "我有什么病？", "seed_records": [{"item": "疾病史", "value": "哮喘"}], "expected_values": ["哮喘"]}
+{"id": 458, "tag": "多轮指代查询", "type": "answer", "question": "那用药呢？", "history": [{"role": "user", "text": "我有什么过敏史？"}, {"role": "assistant", "text": "根据您的健康档案：\n· 过敏史：青霉素"}], "seed_records": [{"item": "用药", "value": "阿司匹林"}, {"item": "过敏史", "value": "青霉素"}], "expected_values": ["阿司匹林"]}
+{"id": 459, "tag": "档案为空", "type": "guide", "question": "我档案里有什么？", "seed_records": []}
+{"id": 460, "tag": "无匹配查询", "type": "guide", "question": "我有没有做过手术？", "seed_records": [{"item": "用药", "value": "阿司匹林"}]}
