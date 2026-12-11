@@ -103,11 +103,20 @@ class GenerationModule:
         return "用户健康档案（已登记条目，可结合做个性化）:\n" + "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------ #
+    def _proposal_block(self, proposal) -> str:
+        """提案路由（档案写入/用药提醒）提示块：回答随确认卡并行下发时注入；无提案返回空串。"""
+        if not proposal:
+            return ""
+        return ("[背景] 系统已根据用户刚才的话整理出待确认申请（确认卡片随本回答一并展示，"
+                "用户点卡片确认后生效）。请在回答中简短、自然地提示用户留意并确认下方卡片；"
+                "严禁声称系统无法设置提醒或记录。\n")
+
+    # ------------------------------------------------------------------ #
     def _answer_prompt(self) -> ChatPromptTemplate:
         return ChatPromptTemplate.from_template("""
 你是一位专业、严谨、有同理心的医疗健康助手。请严格依据下方检索到的参考问答回答用户问题。
 
-{history_block}{memory_block}
+{history_block}{memory_block}{proposal_block}
 用户问题: {question}
 
 检索到的参考问答:
@@ -117,6 +126,7 @@ class GenerationModule:
 - 综合参考问答给出通俗、有条理的回答，可分点说明
 - 不得编造参考问答之外的医学结论；参考未覆盖的部分如实说明"现有参考资料未涉及"
 - 不做确定性诊断（如"你患的就是XX病"），不给出处方药的具体剂量用法
+- 不得由用户提到的药物反推其患有某种疾病（如用户只说在吃降压药，不得表述为"您的高血压"），除非用户明确说过
 - 用户健康档案（如有）可结合进回答做个性化（如"结合您档案中的高血压史"）；但不得声称档案中未记载的信息已登记在档案中，医学结论仍须来自参考问答
 - 急救提醒必须一字不改地使用固定句式："如出现剧烈胸痛、呼吸困难、意识障碍、大量出血等急重表现，请立即就医或拨打120"；不得改写或增删该句式中的症状，也不得把参考问答中未提及的疾病与急重症状建立联系
 - 回答结尾必须（不允许省略）使用固定收尾句："建议您必要时到XX科就诊，由医生进一步评估"（XX 填写参考问答支持的科室名，无明确科室时写"相应科室"）
@@ -124,29 +134,33 @@ class GenerationModule:
 
 回答:""")
 
-    def _chain(self, context: str, history_block: str = "", memory_block: str = ""):
+    def _chain(self, context: str, history_block: str = "", memory_block: str = "",
+               proposal_block: str = ""):
         return (
             # 旧：{"question": RunnablePassthrough(), "context": lambda _: context}（无历史变量）
             {"question": RunnablePassthrough(), "context": lambda _: context,
              "history_block": lambda _: history_block,
-             "memory_block": lambda _: memory_block}
+             "memory_block": lambda _: memory_block,
+             "proposal_block": lambda _: proposal_block}
             | self._answer_prompt() | self.llm | StrOutputParser()
         )
 
     def generate_answer(self, query: str, chunks: List[Document], history=None,
-                        memory=None) -> str:
+                        memory=None, proposal=None) -> str:
         # 旧：answer + _build_citations(chunks) + DISCLAIMER（溯源改为结构化sources由后端返回）
         # 旧：return self._chain(self._build_context(chunks)).invoke(query)（单轮）
         return self._chain(self._build_context(chunks),
                            self._history_block(history),
-                           self._memory_block(memory)).invoke(query)
+                           self._memory_block(memory),
+                           self._proposal_block(proposal)).invoke(query)
 
     def generate_answer_stream(self, query: str, chunks: List[Document], history=None,
-                               memory=None):
+                               memory=None, proposal=None):
         # 旧：for chunk in self._chain(self._build_context(chunks)).stream(query)（单轮）
         for chunk in self._chain(self._build_context(chunks),
                                  self._history_block(history),
-                                 self._memory_block(memory)).stream(query):
+                                 self._memory_block(memory),
+                                 self._proposal_block(proposal)).stream(query):
             yield chunk
 
     # ------------------------------------------------------------------ #

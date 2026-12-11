@@ -320,7 +320,8 @@ class MedicalSystem:
             department, related_diseases = "", []
             if chunks and self._evidence_confident(chunks):
                 answer = _generate_guarded(self.generation.generate_answer,
-                                           question, chunks, history, memory=memory)
+                                           question, chunks, history, memory=memory,
+                                           proposal=prep["proposal"])
                 if answer is not None:
                     sources = _sources_from_chunks(chunks)
                     department = self._vote_department(chunks)
@@ -404,7 +405,8 @@ class MedicalSystem:
             department, related_diseases = "", []
             if chunks and self._evidence_confident(chunks):
                 answer = _generate_guarded(self.generation.generate_answer,
-                                           question, chunks, history, memory=memory)
+                                           question, chunks, history, memory=memory,
+                                           proposal=prep["proposal"])
                 if answer is not None:
                     sources = _sources_from_chunks(chunks)
                     department = self._vote_department(chunks)
