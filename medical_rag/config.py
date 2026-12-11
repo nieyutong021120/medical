@@ -17,7 +17,7 @@ class MedicalConfig:
 
     # 模型配置（沿用现有项目）
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
-    llm_model: str = "deepseek-v4-flash-ascend1"
+    llm_model: str = "deepseek-flash-2"
 
     # 检索配置
     top_k: int = 5          # 最终返回的参考QA数量
