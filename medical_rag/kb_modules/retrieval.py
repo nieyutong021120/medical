@@ -85,38 +85,43 @@ class RetrievalModule:
 
     # ------------------------------------------------------------------ #
     def _rrf_rerank(self, vector_docs: List[Document], bm25_docs: List[Document], k: int = 60) -> List[Document]:
-        """RRF重排 + 质量评分加权。去重键用 chunk_id（QA唯一id）"""
-        doc_scores: Dict[str, float] = {}
-        doc_objects: Dict[str, Document] = {}
+        return rrf_rerank(vector_docs, bm25_docs, k=k)
 
-        def _key(doc: Document) -> str:
-            cid = doc.metadata.get("chunk_id")
-            if cid:
-                return f"id::{cid}"
-            return "md5::" + hashlib.md5(doc.page_content.encode('utf-8')).hexdigest()
 
-        def _accumulate(docs: List[Document], tag: str):
-            for rank, doc in enumerate(docs):
-                key = _key(doc)
-                doc_objects[key] = doc
-                rrf = 1.0 / (k + rank + 1)
-                doc_scores[key] = doc_scores.get(key, 0.0) + rrf
+def rrf_rerank(vector_docs: List[Document], bm25_docs: List[Document], k: int = 60) -> List[Document]:
+    """RRF重排 + 质量评分加权（模块级，供 FAISS/Qdrant 两套检索模块复用）。
+    去重键用 chunk_id（QA唯一id）"""
+    doc_scores: Dict[str, float] = {}
+    doc_objects: Dict[str, Document] = {}
 
-        _accumulate(vector_docs, "向量检索")
-        _accumulate(bm25_docs, "BM25检索")
+    def _key(doc: Document) -> str:
+        cid = doc.metadata.get("chunk_id")
+        if cid:
+            return f"id::{cid}"
+        return "md5::" + hashlib.md5(doc.page_content.encode('utf-8')).hexdigest()
 
-        # 旧：law_type 效力级别加权；现：score 质量评分加权
-        scored = []
-        for key, rrf in doc_scores.items():
-            score = doc_objects[key].metadata.get("score", 4)
-            final = rrf * (1 + 0.05 * (score - 4))
-            doc_objects[key].metadata['rrf_score'] = final
-            scored.append((final, key))
+    def _accumulate(docs: List[Document], tag: str):
+        for rank, doc in enumerate(docs):
+            key = _key(doc)
+            doc_objects[key] = doc
+            rrf = 1.0 / (k + rank + 1)
+            doc_scores[key] = doc_scores.get(key, 0.0) + rrf
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        reranked = [doc_objects[key] for _, key in scored]
+    _accumulate(vector_docs, "向量检索")
+    _accumulate(bm25_docs, "BM25检索")
 
-        logger.info(
-            f"RRF重排完成: 向量{len(vector_docs)} + BM25{len(bm25_docs)} -> 合并{len(reranked)}条QA"
-        )
-        return reranked
+    # 旧：law_type 效力级别加权；现：score 质量评分加权
+    scored = []
+    for key, rrf in doc_scores.items():
+        score = doc_objects[key].metadata.get("score", 4)
+        final = rrf * (1 + 0.05 * (score - 4))
+        doc_objects[key].metadata['rrf_score'] = final
+        scored.append((final, key))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    reranked = [doc_objects[key] for _, key in scored]
+
+    logger.info(
+        f"RRF重排完成: 向量{len(vector_docs)} + BM25{len(bm25_docs)} -> 合并{len(reranked)}条QA"
+    )
+    return reranked

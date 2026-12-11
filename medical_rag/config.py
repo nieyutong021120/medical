@@ -15,6 +15,16 @@ class MedicalConfig:
     data_path: str = "../Huatuo-Lite/format_data.jsonl"  # 华佗QA对数据
     index_save_path: str = "./vector_index"              # 向量索引持久化目录
 
+    # 检索后端（批次一~三）：专用向量库 + 分科室路由
+    vector_backend: str = "faiss"   # "faiss"（旧全库混合检索）| "qdrant"（分科室Qdrant+兜底）
+    clean_data_path: str = "../Huatuo-Lite/format_data_clean.jsonl"    # 清洗管线产物（qdrant 后端读此文件）
+    clean_embedding_path: str = "../Huatuo-Lite/clean_embeddings.npz"  # 清洗后问题向量（入库复用）
+    qdrant_path: str = "./qdrant_db"  # Qdrant 本地嵌入式库目录（collection + BM25 pkl）
+    near_dup_cosine_threshold: float = 0.95  # 近似去重：问题向量余弦相似度下限（清洗管线）
+    # Qdrant 向量相似度换算为 1-cos 后喂闸门（越小越相关），与旧 FAISS L2² 阈值不同量纲。
+    # 以下为临时值（≈旧 0.55 的一半量纲），需评测扫参标定（scripts/eval_threshold_sweep.py）
+    qdrant_dist_confidence_threshold: float = 0.28
+
     # 模型配置（沿用现有项目）
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     llm_model: str = "deepseek-flash-2"

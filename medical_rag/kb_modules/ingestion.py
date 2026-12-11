@@ -54,6 +54,37 @@ class IngestionModule:
         logger.info(f"加载完成: {len(docs)} 条QA对，跳过空字段 {skipped} 条")
         return docs
 
+    def load_clean_documents(self) -> List[Document]:
+        """加载清洗后数据（qdrant 后端用）：chunk_id 已是稳定ID，source_id 溯源原 id。"""
+        path = Path(self.data_path)
+        if not path.exists():
+            raise FileNotFoundError(f"数据文件不存在: {path}")
+        logger.info(f"正在加载清洗后QA数据: {path}")
+        docs, skipped = [], 0
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                d = json.loads(line)
+                q = (d.get("question") or "").strip()
+                a = (d.get("answer") or "").strip()
+                if not q or not a:
+                    skipped += 1
+                    continue
+                docs.append(Document(
+                    page_content=q,
+                    metadata={
+                        "chunk_id": str(d.get("chunk_id") or d.get("source_id") or ""),
+                        "answer": a,
+                        "score": int(d.get("score", 4)),
+                        "label": d.get("label", "其他"),
+                        "related_diseases": d.get("related_diseases", ""),
+                        "source_id": str(d.get("source_id") or ""),
+                        "source": "Huatuo-Lite",
+                    },
+                ))
+        self.documents = docs
+        logger.info(f"加载完成: {len(docs)} 条QA对，跳过空字段 {skipped} 条")
+        return docs
+
     def get_bm25_documents(self) -> List[Document]:
         """BM25语料：question+answer，chunk_id 与向量侧一致供RRF去重"""
         return [

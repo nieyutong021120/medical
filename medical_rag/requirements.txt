@@ -4,6 +4,7 @@ langchain-text-splitters==0.3.8
 langchain-community==0.3.27
 langchain-openai>=0.3.0  # 三个 LLM 模块统一走 ChatOpenAI（OpenAI 兼容端点）
 faiss-cpu>=1.7.0
+qdrant-client>=1.10.0  # 分科室向量库（本地嵌入式模式，免Docker）
 Markdown==3.8.2
 sentence-transformers>=3.0.0
 rank_bm25==0.2.2

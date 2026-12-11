@@ -11,6 +11,7 @@ related_diseases 聚合去重，零额外模型调用。
 import os
 import sys
 import logging
+import pickle
 from collections import defaultdict
 from pathlib import Path
 
@@ -30,6 +31,9 @@ from kb_modules.agent_loop import (
     AgentLoop, FEATURE_SPECS, register_unified_tools,
     MEDICATION_PROPOSAL_TEXT, RECORD_GUIDE_ANSWER, RECORD_PROPOSAL_TEXT, format_record_answer,
 )
+from kb_modules.department_router import DepartmentRouter
+from kb_modules.qdrant_store import DepartmentQdrantStore
+from kb_modules.qdrant_retrieval import QdrantRetrievalModule
 
 load_dotenv()
 
@@ -86,23 +90,38 @@ class MedicalSystem:
         self.ingestion: IngestionModule = None
         self.indexing: IndexingModule = None
         self.retrieval: RetrievalModule = None
+        self.qdrant_store: DepartmentQdrantStore = None
         self.dialogue: DialogueModule = None
         self.generation: GenerationModule = None
         self.harness: ToolRegistry = None
         self.loop: AgentLoop = None
 
-        if not Path(self.config.data_path).exists():
-            raise FileNotFoundError(f"数据文件不存在: {self.config.data_path}")
+        required_data = (self.config.clean_data_path
+                         if self.config.vector_backend == "qdrant"
+                         else self.config.data_path)
+        if not Path(required_data).exists():
+            raise FileNotFoundError(f"数据文件不存在: {required_data}")
         if not os.getenv("API_KEY"):
             raise ValueError("请设置 API_KEY 环境变量")
 
     def initialize_system(self):
         print("正在初始化医疗RAG系统...")
-        self.ingestion = IngestionModule(self.config.data_path)
-        self.indexing = IndexingModule(
-            model_name=self.config.embedding_model,
-            index_save_path=self.config.index_save_path,
+        self.ingestion = IngestionModule(
+            self.config.clean_data_path if self.config.vector_backend == "qdrant"
+            else self.config.data_path
         )
+        if self.config.vector_backend == "qdrant":
+            self.indexing = None
+            self.qdrant_store = DepartmentQdrantStore(
+                path=self.config.qdrant_path,
+                model_name=self.config.embedding_model,
+                retriever_k=self.config.retriever_k,
+            )
+        else:
+            self.indexing = IndexingModule(
+                model_name=self.config.embedding_model,
+                index_save_path=self.config.index_save_path,
+            )
         self.dialogue = DialogueModule(
             model_name=self.config.llm_model,
             temperature=self.config.temperature,
@@ -116,23 +135,26 @@ class MedicalSystem:
 
     def build_knowledge_base(self):
         print("\n正在构建知识库...")
-        self.ingestion.load_documents()
+        if self.config.vector_backend == "qdrant":
+            self._build_qdrant_knowledge_base()
+        else:
+            self.ingestion.load_documents()
 
-        vectorstore = self.indexing.load_index()
-        if vectorstore is None:
-            print("未找到已保存的向量索引，开始构建新索引（17.8万条，耗时较长）...")
-            vectorstore = self.indexing.build_vector_index(self.ingestion.documents)
-            self.indexing.save_index()
+            vectorstore = self.indexing.load_index()
+            if vectorstore is None:
+                print("未找到已保存的向量索引，开始构建新索引（17.8万条，耗时较长）...")
+                vectorstore = self.indexing.build_vector_index(self.ingestion.documents)
+                self.indexing.save_index()
 
-        bm25 = self.indexing.load_bm25_index()
-        if bm25 is None:
-            print("未找到BM25缓存，开始构建...")
-            bm25 = self.indexing.build_bm25_index(
-                self.ingestion.get_bm25_documents(), k=self.config.retriever_k
-            )
-            self.indexing.save_index()
+            bm25 = self.indexing.load_bm25_index()
+            if bm25 is None:
+                print("未找到BM25缓存，开始构建...")
+                bm25 = self.indexing.build_bm25_index(
+                    self.ingestion.get_bm25_documents(), k=self.config.retriever_k
+                )
+                self.indexing.save_index()
 
-        self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
+            self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
 
         # 循环与工具（Batch A / Batch D）：Harness 工具注册表 + 决策-执行-反馈循环引擎。
         # 统一决策空间（问询/档案/用药提醒单入口合一），模型按消息自行路由；
@@ -151,6 +173,40 @@ class MedicalSystem:
         print(f"   科室数: {len(stats['departments'])}")
         print(f"   平均答案长度: {stats['avg_answer_len']} 字")
         print("知识库构建完成！")
+
+    # ------------------------------------------------------------------ #
+    def _load_dept_bm25(self):
+        """qdrant 后端：加载分科室 BM25 + 全库兜底 BM25（build_qdrant.py 产物）。"""
+        by_dept = {}
+        for dept in self.qdrant_store.departments:
+            p = self.qdrant_store.bm25_path(dept)
+            if not p.exists():
+                logger.warning(f"科室 BM25 缺失（该科室可能无数据）: {dept}")
+                continue
+            with open(p, "rb") as f:
+                by_dept[dept] = pickle.load(f)
+        full_path = self.qdrant_store.bm25_full_path()
+        if not full_path.exists():
+            raise RuntimeError(
+                f"全库 BM25 索引缺失: {full_path}。"
+                f"请先运行 python medical_rag/scripts/build_qdrant.py"
+            )
+        with open(full_path, "rb") as f:
+            bm25_full = pickle.load(f)
+        return by_dept, bm25_full
+
+    def _build_qdrant_knowledge_base(self):
+        print("正在加载知识库（Qdrant 分科室 + 科室路由）...")
+        self.ingestion.load_clean_documents()
+        self.qdrant_store.load()
+        bm25_by_dept, bm25_full = self._load_dept_bm25()
+        router = DepartmentRouter(model_name=self.config.llm_model)
+        self.retrieval = QdrantRetrievalModule(
+            self.qdrant_store, bm25_by_dept, bm25_full, router,
+            retriever_k=self.config.retriever_k,
+            rrf_confidence_threshold=self.config.rrf_confidence_threshold,
+            dist_confidence_threshold=self.config.qdrant_dist_confidence_threshold,
+        )
 
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -184,7 +240,11 @@ class MedicalSystem:
         if meta.get("rrf_score", 0.0) >= self.config.rrf_confidence_threshold:
             return True
         dist = meta.get("vector_top1_dist")
-        return dist is not None and dist <= self.config.dist_confidence_threshold
+        # qdrant 后端相似度为 1-cos 量纲，与 FAISS L2² 量纲不同，各自独立阈值
+        dist_thr = (self.config.qdrant_dist_confidence_threshold
+                    if self.config.vector_backend == "qdrant"
+                    else self.config.dist_confidence_threshold)
+        return dist is not None and dist <= dist_thr
 
     @staticmethod
     def _emit(sink, kind: str, text: str = None, **payload):
