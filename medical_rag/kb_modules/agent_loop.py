@@ -324,8 +324,10 @@ class AgentLoop:
         ctx = RunContext(question=question, history=history or [], **(ctx_extra or {}))
         bound = self.registry.bind(spec.tools, ctx)
         llm_with_tools = self.llm.bind_tools(list(bound.values()))
+        # 用 replace 而非 str.format：功能模板常含 JSON 示例花括号（如 {"item":…}），format 会误当占位符抛 KeyError
+        system_content = spec.system_prompt.replace("{max_iterations}", str(spec.max_iterations))
         messages = [
-            SystemMessage(content=spec.system_prompt.format(max_iterations=spec.max_iterations)),
+            SystemMessage(content=system_content),
             HumanMessage(content=self._user_content(question, history, prior_clarification)),
         ]
 
