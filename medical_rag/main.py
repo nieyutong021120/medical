@@ -57,6 +57,19 @@ def _reject_answer(reason: str) -> str:
     return REJECT_ANSWER_SKELETON.format(reason=f"（{r}）" if r else "")
 
 
+def _generate_guarded(generate_fn, *args):
+    """生成兜底：LLM 偶发返回空/过短回答时重试一次，仍失败返回 None（由调用方回退固定话术）。"""
+    answer = generate_fn(*args)
+    if answer and len(answer.strip()) >= 20:
+        return answer
+    logger.warning("生成回答为空或过短，重试一次")
+    answer = generate_fn(*args)
+    if answer and len(answer.strip()) >= 20:
+        return answer
+    logger.warning("生成重试仍为空或过短，回退固定话术")
+    return None
+
+
 class MedicalSystem:
     """医疗智能助手系统"""
 
@@ -241,7 +254,10 @@ class MedicalSystem:
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
         # 旧：answer = self.generation.generate_answer(question, chunks)（单轮）
-        answer = self.generation.generate_answer(question, chunks, history)
+        answer = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+        if answer is None:
+            return {"route": route, "answer": NO_MATCH_ANSWER, "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": rewritten}
         sources = [{
             "id": c.metadata.get("chunk_id", ""),
             "question": c.page_content,
@@ -309,7 +325,14 @@ class MedicalSystem:
             "rewritten_query": rewritten,
         }
         # 旧：yield from self.generation.generate_answer_stream(question, chunks)（单轮）
-        yield from self.generation.generate_answer_stream(question, chunks, history)
+        pieces = []
+        for piece in self.generation.generate_answer_stream(question, chunks, history):
+            pieces.append(piece)
+            yield piece
+        if not "".join(pieces).strip():
+            # LLM 偶发空流：退回一次性生成重试一次，仍失败用固定话术兜底
+            fallback = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+            yield fallback if fallback is not None else NO_MATCH_ANSWER
 
     # ------------------------------------------------------------------ #
     # 体检报告分析（Batch B）：解析与异常标记在上传接口层确定性完成，
@@ -355,7 +378,9 @@ class MedicalSystem:
             return {"route": "no_match", "answer": REPORT_NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten, "items": items}
 
-        answer = self.generation.generate_report_card(question, chunks)
+        answer = _generate_guarded(self.generation.generate_report_card, question, chunks)
+        if answer is None:
+            answer = REPORT_NO_MATCH_ANSWER
         sources = [{
             "id": c.metadata.get("chunk_id", ""),
             "question": c.page_content,
