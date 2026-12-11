@@ -31,7 +31,9 @@ class MedicalConfig:
 
     # 生成配置（沿用现有项目）
     temperature: float = 0.2
-    max_tokens: int = 2048
+    # deepseek-flash-2 为推理模型：报告卡等复杂 prompt 会先花 token 思考再输出文本，
+    # 2048 预算会被推理全部吃掉（finish_reason=length、text 为空），须留足推理+输出余量
+    max_tokens: int = 8192
 
     @classmethod
     def from_dict(cls, config_dict: Dict[str, Any]) -> 'MedicalConfig':

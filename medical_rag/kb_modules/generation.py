@@ -60,6 +60,9 @@ class GenerationModule:
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             max_retries=5,
+            # deepseek-flash-2 为推理模型，思考会吃掉 max_tokens 预算导致空输出；
+            # 关闭思考模式（网关不支持该参数时会忽略，max_tokens 余量兜底）
+            extra_body={"chat_template_kwargs": {"thinking": False}},
         )
         logger.info("生成LLM初始化完成")
 
