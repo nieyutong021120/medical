@@ -131,34 +131,3 @@ class GenerationModule:
         # 旧：for chunk in self._chain(self._build_context(chunks)).stream(query)（单轮）
         for chunk in self._chain(self._build_context(chunks), self._history_block(history)).stream(query):
             yield chunk
-
-    # ------------------------------------------------------------------ #
-    # 体检报告解读卡（Batch B）：固定三章节 Markdown，前端按 "## " 分节渲染卡片
-    # ------------------------------------------------------------------ #
-    def generate_report_card(self, report_block: str, chunks: List[Document]) -> str:
-        prompt = ChatPromptTemplate.from_template("""
-你是一位专业、严谨、有同理心的医疗健康助手。请严格依据下方的体检报告解析结果与检索到的参考问答，生成一份"报告解读卡"。
-
-报告解析结果:
-{report_block}
-
-检索到的参考问答:
-{context}
-
-输出要求:
-- 严格使用以下 Markdown 结构，章节标题行以 "## " 开头，共三个章节，不要增加或遗漏章节:
-## 报告摘要
-（用一两句话概括整体情况）
-## 异常项解读
-（仅解读标记为偏高/偏低/阳性的条目，每条格式: "- 项目名（结果，参考范围）：通俗解读与建议"；解读必须依据参考问答，不得编造；参考问答未覆盖的项目如实说明"现有参考资料未覆盖，建议咨询医生"）
-## 就医建议
-（给出就诊科室建议；结尾必须使用固定收尾句"建议您必要时到XX科就诊，由医生进一步评估"；涉及急重指标明显异常时提醒及时就医，急救提醒使用固定句式"如出现……等急重表现，请立即就医或拨打120"，不得改写或增删）
-- 不做确定性诊断，不给出处方药剂量用法
-- 不要提及"参考1/参考2"等编号
-
-解读卡:""")
-        chain = prompt | self.llm | StrOutputParser()
-        return chain.invoke({
-            "report_block": report_block,
-            "context": self._build_context(chunks),
-        })

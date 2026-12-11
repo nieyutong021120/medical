@@ -3,4 +3,3 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 python-dotenv>=1.0.0
 PyJWT>=2.0
-python-multipart>=0.0.9  # 体检报告 multipart 上传（File/Form）

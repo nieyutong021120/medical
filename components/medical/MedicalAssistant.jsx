@@ -14,7 +14,7 @@ import SourceDrawer from "./SourceDrawer.jsx";
 import AuthPanel from "./AuthPanel.jsx";
 import { ASSISTANT, FALLBACK_STATS } from "../../data/medicalKnowledge.js";
 // 旧：import { askBackend, askBackendStream, fetchHealth }（askBackend 为 SSE 失败回退，已弃用）
-import { askBackendStream, fetchHealth, analyzeReport } from "../../lib/medicalApi.js";
+import { askBackendStream, fetchHealth } from "../../lib/medicalApi.js";
 import { API_BASE } from "../../lib/config.js";
 import { getToken, fetchMe, logout as authLogout } from "../../lib/auth.js";
 import {
@@ -26,12 +26,11 @@ import {
 let localSeq = 0;
 const tmpId = () => `local-${++localSeq}`;
 
-// 四个功能入口（前端选择功能，后端按功能模板决策）：Batch A 问询、Batch B 报告分析可用
+// 功能入口（前端选择功能，后端按功能模板决策）：Batch A 问询已上线
 const FEATURES = {
   inquiry: { title: "健康问询", hint: "建议描述：症状、部位、持续时间、伴随症状" },
   record: { title: "健康档案管理", hint: "" },
   medication: { title: "用药提醒", hint: "" },
-  report: { title: "体检报告分析", hint: "上传文本型 PDF 体检报告，可补充文字说明（扫描件暂不支持）" },
 };
 
 export default function MedicalAssistant() {
@@ -183,9 +182,9 @@ export default function MedicalAssistant() {
     setSideOpen(false);
   }, []);
 
-  // 功能入口选择：问询与报告分析已上线，档案/用药提示即将上线
+  // 功能入口选择：问询已上线，档案/用药提示即将上线
   const selectFeature = useCallback((f) => {
-    if (f === "inquiry" || f === "report") {
+    if (f === "inquiry") {
       setFeature(f);
       setView("chat");
       setSideOpen(false);
@@ -347,61 +346,6 @@ export default function MedicalAssistant() {
       .finally(() => { setPending(false); setToolStatus(""); });
   }, [activeId, pending, conversations, showToast, swapMsgId, patchMsg, feature]);
 
-  // 体检报告分析：上传 PDF → 非流式一次性返回解读卡（kind="report"，ChatMessage 渲染卡片）
-  const sendReport = useCallback((file, description) => {
-    if (pending) return;
-    const convId = activeId;
-    const conv = conversations.find((c) => c.id === convId);
-    const firstMessage = !conv || conv.messages.length === 0;
-    const label = `[报告] ${file.name}` + (description.trim() ? `\n${description.trim()}` : "");
-    const title = firstMessage
-      ? `报告：${file.name.slice(0, 14)}${file.name.length > 14 ? "…" : ""}`
-      : conv.title;
-    const userMsg = { id: tmpId(), role: "user", text: label, ts: Date.now() };
-    setConversations((prev) => prev.map((c) => (
-      c.id === convId ? { ...c, title, messages: [...c.messages, userMsg] } : c
-    )));
-    appendMessage(convId, userMsg)
-      .then((saved) => swapMsgId(convId, userMsg.id, saved.id))
-      .catch(() => showToast("历史保存失败（后端未启动）"));
-    if (firstMessage) patchConversation(convId, { title }).catch(() => {});
-    setPending(true);
-    setToolStatus("正在解析报告…");
-
-    const botId = tmpId();
-    analyzeReport(file, description, { conversationId: convId })
-      .then((res) => {
-        const botMsg = {
-          id: botId, role: "assistant", kind: "report", ts: Date.now(),
-          text: res.answer || "", streaming: false, fresh: false,
-          sources: res.sources || [],
-          department: res.department || "",
-          related_diseases: res.related_diseases || [],
-          note: res.disclaimer || "",
-          route: res.route,
-          items: res.items || [],
-        };
-        setConversations((prev) => prev.map((c) => (
-          c.id === convId ? { ...c, messages: [...c.messages, botMsg] } : c
-        )));
-        const { streaming, fresh, ...toSave } = { ...botMsg };
-        appendMessage(convId, toSave)
-          .then((saved) => swapMsgId(convId, botId, saved.id))
-          .catch(() => {});
-      })
-      .catch((err) => {
-        const detail = err.name === "AbortError" ? "请求超时" : (err.message || "网络错误");
-        const errText = err instanceof TypeError
-          ? `无法连接医疗后端（${API_BASE}）：${detail}。请先启动后端服务后重试。`
-          : `报告分析失败：${detail}。请稍后重试。`;
-        const botMsg = { id: tmpId(), role: "assistant", kind: "error", text: errText, ts: Date.now() };
-        setConversations((prev) => prev.map((c) => (
-          c.id === convId ? { ...c, messages: [...c.messages, botMsg] } : c
-        )));
-      })
-      .finally(() => { setPending(false); setToolStatus(""); });
-  }, [activeId, pending, conversations, showToast, swapMsgId]);
-
   const markRevealed = useCallback((msgId) => {
     setConversations((prev) => prev.map((c) => ({
       ...c,
@@ -510,10 +454,8 @@ export default function MedicalAssistant() {
             pending={pending}
             toolStatus={toolStatus}
             stats={stats}
-            feature={feature}
             hint={FEATURES[feature].hint}
             onSend={send}
-            onSendReport={sendReport}
             onCopy={copyMessage}
             onFeedback={feedback}
             onOpenSource={openEntry}

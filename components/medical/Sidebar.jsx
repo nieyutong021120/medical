@@ -67,10 +67,6 @@ export default function Sidebar({
           <Icon.pill /> 用药提醒
           <span className="soon-badge">即将上线</span>
         </button>
-        <button className="side-nav-item" onClick={() => onFeature("report")}>
-          <Icon.doc /> 体检报告分析
-          <span className="soon-badge">即将上线</span>
-        </button>
         <button className={"side-nav-item" + (view === "knowledge" ? " active" : "")} onClick={() => onNav("knowledge")}>
           <Icon.book /> 知识库概览
         </button>
