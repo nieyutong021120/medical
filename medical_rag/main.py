@@ -66,6 +66,18 @@ def _generate_guarded(generate_fn, *args):
     return None
 
 
+def _sources_from_chunks(chunks):
+    """检索证据 → 结构化 sources（前端渲染溯源卡片）。"""
+    return [{
+        "id": c.metadata.get("chunk_id", ""),
+        "question": c.page_content,
+        "answer": c.metadata.get("answer", ""),
+        "label": c.metadata.get("label", ""),
+        "score": c.metadata.get("score", 0),
+        "related_diseases": c.metadata.get("related_diseases", ""),
+    } for c in chunks]
+
+
 class MedicalSystem:
     """医疗智能助手系统"""
 
@@ -181,8 +193,21 @@ class MedicalSystem:
             return
         sink({"kind": kind, "text": text, "payload": payload})
 
+    def _proposal_reply(self, kind: str, question: str, entries: list, fallback: str) -> str:
+        """提案类路由（档案写入/用药提醒）的确认引导回复：LLM 生成，失败/过短回退固定文案。"""
+        for _ in range(2):
+            try:
+                reply = self.generation.generate_proposal_reply(kind, question, entries)
+            except Exception as e:
+                logger.warning("提案回复生成失败: %s", e)
+                reply = ""
+            if reply and len(reply.strip()) >= 8:
+                return reply.strip()
+        return fallback
+
     def _run_feature_loop(self, feature: str, question: str, history=None,
-                          sink=None, prior_clarification=None, record_provider=None):
+                          sink=None, prior_clarification=None, record_provider=None,
+                          memory=None):
         """
         功能决策-执行循环（生成器）：
           途中 yield {"_event":"tool",…}（工具轨迹，供 SSE 透传；sink 已落库）
@@ -190,18 +215,24 @@ class MedicalSystem:
                       proposal, record_entries}
         feature：功能名（前端固定传 unified；旧值 inquiry/record 回退统一模板，兼容旧前端）。
         终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术 |
-          propose_record→record_proposal（档案写入申请）| propose_medication→medication_proposal（用药提醒申请）|
-          record_answer/record_guide→档案作答/引导。
-        调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3。
+          answer_proposal→record_proposal/medication_proposal（按 action_type 区分，
+          提案随审批卡 + 检索证据并行作答）| record_answer/record_guide→档案作答/引导。
+        调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3，
+          提案并行检索=3（提案+检索+作答）。
         sink：事件回调（decision/tool_call/terminate 落线程事件流）。
         record_provider：档案/用药提醒工具 per-request 回调（查询/建审批），由后端注入。
+        memory：用户健康档案摘要（记忆体系），注入决策 prompt（上下文/检索词/防重复提议）。
         """
         spec = FEATURE_SPECS.get(feature) or FEATURE_SPECS["unified"]
+        ctx_extra = {}
+        if record_provider:
+            ctx_extra["record_provider"] = record_provider
+        if memory:
+            ctx_extra["record_memory"] = memory
         result = None
         for ev in self.loop.run(spec, question, history,
                                 prior_clarification=prior_clarification, sink=sink,
-                                ctx_extra={"record_provider": record_provider}
-                                if record_provider else None):
+                                ctx_extra=ctx_extra or None):
             if ev.get("_event") == "loop_result":
                 result = ev
             else:
@@ -223,17 +254,17 @@ class MedicalSystem:
                    "clarification": result["clarification"] or FALLBACK_CLARIFY,
                    "reject_reason": ""}
             return
-        if action == "propose_record":
-            # 档案写入申请已创建（审批由后端 approvals 表承载），前端渲染确认卡片
-            yield {"_event": "prep", "route": "record_proposal", "chunks": [],
-                   "rewritten": question, "clarification": "", "reject_reason": "",
-                   "proposal": result.get("proposal") or {}}
-            return
-        if action == "propose_medication":
-            # 用药提醒设置申请（复用审批协议，action_type=medication_reminder），前端渲染确认卡片
-            yield {"_event": "prep", "route": "medication_proposal", "chunks": [],
-                   "rewritten": question, "clarification": "", "reject_reason": "",
-                   "proposal": result.get("proposal") or {}}
+        if action == "answer_proposal":
+            # Batch D2：动作类提案 + 检索作答并行。提案随 approval 走确认卡（审批由后端
+            # approvals 表承载），检索证据（可能有/无）随 chunks 走正常回答生成。
+            # 按提案 action_type 区分档案写入 / 用药提醒路由（前端据此渲染卡片文案）。
+            proposal = result.get("proposal") or {}
+            route = ("medication_proposal"
+                     if proposal.get("action_type") == "medication_reminder"
+                     else "record_proposal")
+            yield {"_event": "prep", "route": route, "chunks": result["chunks"],
+                   "rewritten": result["rewritten"], "clarification": "", "reject_reason": "",
+                   "proposal": proposal}
             return
         if action == "record_answer":
             yield {"_event": "prep", "route": "record_answer", "chunks": [],
@@ -252,11 +283,12 @@ class MedicalSystem:
 
     def ask_with_sources(self, question: str, history=None, event_sink=None,
                          prior_clarification=None, feature: str = "inquiry",
-                         record_provider=None) -> dict:
+                         record_provider=None, memory=None) -> dict:
         """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query, approval}
         event_sink：事件回调（后端写线程事件流）；prior_clarification：上一轮追问内容；
         feature：功能名（前端固定传 unified，对应功能模板与 threads.type）；
-        record_provider：档案/用药提醒工具 per-request 回调。"""
+        record_provider：档案/用药提醒工具 per-request 回调；
+        memory：用户健康档案摘要（记忆体系，注入决策与生成）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
             raise ValueError("请先构建知识库")
 
@@ -264,7 +296,7 @@ class MedicalSystem:
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
                                          prior_clarification=prior_clarification,
-                                         record_provider=record_provider):
+                                         record_provider=record_provider, memory=memory):
             if ev.get("_event") == "prep":
                 prep = ev  # 非流式接口丢弃 tool 轨迹事件（事件已由 sink 记录）
         route, chunks, rewritten = prep["route"], prep["chunks"], prep["rewritten"]
@@ -277,19 +309,31 @@ class MedicalSystem:
             self._emit(event_sink, "clarify", text=prep["clarification"])
             return {"route": route, "answer": prep["clarification"], "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
-        if route == 'record_proposal':
-            # 档案写入申请：回答为固定引导文案，审批信息随 approval 字段返回（前端渲染确认卡片）
-            self._emit(event_sink, "proposal", text=RECORD_PROPOSAL_TEXT,
+        if route in ('record_proposal', 'medication_proposal'):
+            # Batch D2：提案类路由并行走检索作答——检索证据过置信度闸门则生成基于检索的
+            # 实质回复（附 sources/科室/相关疾病）；检索无证据时回退确认引导话术。
+            # 两种情况下审批卡均随 approval 字段返回（前端按 action_type 渲染）。
+            kind = "medication" if route == "medication_proposal" else "record"
+            entries = (prep["proposal"] or {}).get("items") or []
+            chunks = prep.get("chunks") or []
+            answer, sources = None, []
+            department, related_diseases = "", []
+            if chunks and self._evidence_confident(chunks):
+                answer = _generate_guarded(self.generation.generate_answer,
+                                           question, chunks, history, memory=memory)
+                if answer is not None:
+                    sources = _sources_from_chunks(chunks)
+                    department = self._vote_department(chunks)
+                    related_diseases = self._collect_diseases(chunks)
+            if answer is None:
+                answer = self._proposal_reply(kind, question, entries,
+                                              MEDICATION_PROPOSAL_TEXT if kind == "medication"
+                                              else RECORD_PROPOSAL_TEXT)
+            self._emit(event_sink, "proposal", text=answer,
                        approval_id=prep["proposal"].get("id"))
-            return {"route": route, "answer": RECORD_PROPOSAL_TEXT, "sources": [],
-                    "department": "", "related_diseases": [], "rewritten_query": question,
-                    "approval": prep["proposal"]}
-        if route == 'medication_proposal':
-            # 用药提醒设置申请：审批复用同一协议，前端按 action_type 渲染提醒确认卡片
-            self._emit(event_sink, "proposal", text=MEDICATION_PROPOSAL_TEXT,
-                       approval_id=prep["proposal"].get("id"))
-            return {"route": route, "answer": MEDICATION_PROPOSAL_TEXT, "sources": [],
-                    "department": "", "related_diseases": [], "rewritten_query": question,
+            return {"route": route, "answer": answer, "sources": sources,
+                    "department": department, "related_diseases": related_diseases,
+                    "rewritten_query": prep.get("rewritten") or question,
                     "approval": prep["proposal"]}
         if route == 'record_answer':
             return {"route": route, "answer": format_record_answer(prep["record_entries"]),
@@ -303,18 +347,12 @@ class MedicalSystem:
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
         # 旧：answer = self.generation.generate_answer(question, chunks)（单轮）
-        answer = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+        answer = _generate_guarded(self.generation.generate_answer, question, chunks,
+                                   history, memory=memory)
         if answer is None:
             return {"route": route, "answer": NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
-        sources = [{
-            "id": c.metadata.get("chunk_id", ""),
-            "question": c.page_content,
-            "answer": c.metadata.get("answer", ""),
-            "label": c.metadata.get("label", ""),
-            "score": c.metadata.get("score", 0),
-            "related_diseases": c.metadata.get("related_diseases", ""),
-        } for c in chunks]
+        sources = _sources_from_chunks(chunks)
         return {
             "route": route,
             "answer": answer,
@@ -325,10 +363,12 @@ class MedicalSystem:
         }
 
     def ask_stream(self, question: str, history=None, prior_clarification=None,
-                   feature: str = "inquiry", event_sink=None, record_provider=None):
+                   feature: str = "inquiry", event_sink=None, record_provider=None,
+                   memory=None):
         """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)
         prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名（固定 unified）；
-        record_provider：档案/用药提醒工具 per-request 回调（审批信息随 meta.approval 返回）。
+        record_provider：档案/用药提醒工具 per-request 回调（审批信息随 meta.approval 返回）；
+        memory：用户健康档案摘要（记忆体系）。
         事件写库：tool 事件由后端从 yield 的片段记录；event_sink 只落 decision/terminate 类
         事件（后端过滤 tool_call 避免双写）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
@@ -338,7 +378,7 @@ class MedicalSystem:
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
                                          prior_clarification=prior_clarification,
-                                         record_provider=record_provider):
+                                         record_provider=record_provider, memory=memory):
             if ev.get("_event") == "prep":
                 prep = ev
             else:
@@ -354,15 +394,30 @@ class MedicalSystem:
                    "rewritten_query": question}
             yield prep["clarification"]
             return
-        if route == 'record_proposal':
-            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
-                   "rewritten_query": question, "approval": prep["proposal"]}
-            yield RECORD_PROPOSAL_TEXT
-            return
-        if route == 'medication_proposal':
-            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
-                   "rewritten_query": question, "approval": prep["proposal"]}
-            yield MEDICATION_PROPOSAL_TEXT
+        if route in ('record_proposal', 'medication_proposal'):
+            # Batch D2：提案类路由并行走检索作答（证据过闸门→检索作答；否则回退引导话术），
+            # 审批卡随 meta.approval 下发，回答随 delta 下发
+            kind = "medication" if route == "medication_proposal" else "record"
+            entries = (prep["proposal"] or {}).get("items") or []
+            chunks = prep.get("chunks") or []
+            answer, sources = None, []
+            department, related_diseases = "", []
+            if chunks and self._evidence_confident(chunks):
+                answer = _generate_guarded(self.generation.generate_answer,
+                                           question, chunks, history, memory=memory)
+                if answer is not None:
+                    sources = _sources_from_chunks(chunks)
+                    department = self._vote_department(chunks)
+                    related_diseases = self._collect_diseases(chunks)
+            if answer is None:
+                answer = self._proposal_reply(kind, question, entries,
+                                              MEDICATION_PROPOSAL_TEXT if kind == "medication"
+                                              else RECORD_PROPOSAL_TEXT)
+            yield {"route": route, "sources": sources, "department": department,
+                   "related_diseases": related_diseases,
+                   "rewritten_query": prep.get("rewritten") or question,
+                   "approval": prep["proposal"]}
+            yield answer
             return
         if route == 'record_answer':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
@@ -380,14 +435,7 @@ class MedicalSystem:
             yield NO_MATCH_ANSWER
             return
 
-        sources = [{
-            "id": c.metadata.get("chunk_id", ""),
-            "question": c.page_content,
-            "answer": c.metadata.get("answer", ""),
-            "label": c.metadata.get("label", ""),
-            "score": c.metadata.get("score", 0),
-            "related_diseases": c.metadata.get("related_diseases", ""),
-        } for c in chunks]
+        sources = _sources_from_chunks(chunks)
         yield {
             "route": route,
             "sources": sources,
@@ -397,12 +445,14 @@ class MedicalSystem:
         }
         # 旧：yield from self.generation.generate_answer_stream(question, chunks)（单轮）
         pieces = []
-        for piece in self.generation.generate_answer_stream(question, chunks, history):
+        for piece in self.generation.generate_answer_stream(question, chunks, history,
+                                                            memory=memory):
             pieces.append(piece)
             yield piece
         if not "".join(pieces).strip():
             # LLM 偶发空流：退回一次性生成重试一次，仍失败用固定话术兜底
-            fallback = _generate_guarded(self.generation.generate_answer, question, chunks, history)
+            fallback = _generate_guarded(self.generation.generate_answer, question, chunks,
+                                         history, memory=memory)
             yield fallback if fallback is not None else NO_MATCH_ANSWER
 
     # ------------------------------------------------------------------ #

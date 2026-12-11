@@ -40,8 +40,10 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     prior = thread_service.prior_clarification(thread)
     run_id = thread_service.uid()
     turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
-    # 统一决策空间：档案/用药提醒工具回调 per-request 构造（查询/建审批），由工具层注入决策循环
+    # 统一决策空间：档案/用药提醒工具回调 per-request 构造（查询/建审批），由工具层注入决策循环；
+    # memory 为用户已登记档案条目（记忆体系），随每轮注入决策与生成
     provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
+    memory = record_service.get_user_records(_user["id"])
 
     def sink(ev):
         thread_service.record_event(thread_id, run_id, turn,
@@ -51,7 +53,8 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
         # 旧：result = system.ask_with_sources(question)（单轮，无历史）
         result = system.ask_with_sources(question, history=history,
                                          event_sink=sink, prior_clarification=prior,
-                                         feature=body.feature, record_provider=provider)
+                                         feature=body.feature, record_provider=provider,
+                                         memory=memory)
     except Exception as e:  # LLM/检索异常统一转为 500，前端展示错误气泡
         logger.exception("问答失败")
         thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
@@ -102,6 +105,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
         approval = None
         answer_parts = []
         provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
+        memory = record_service.get_user_records(_user["id"])
 
         def sink(ev):
             # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写
@@ -115,7 +119,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
             # 旧：for piece in system.ask_stream(question)（单轮，无历史）
             for piece in system.ask_stream(question, history=history, prior_clarification=prior,
                                            feature=body.feature, event_sink=sink,
-                                           record_provider=provider):
+                                           record_provider=provider, memory=memory):
                 if isinstance(piece, dict):
                     # 旧：所有 dict 一律按 meta 发送；阶段二引擎可 yield {"_event":"tool",…}
                     event = piece.pop("_event", "meta")

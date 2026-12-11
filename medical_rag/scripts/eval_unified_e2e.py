@@ -1,12 +1,15 @@
-"""统一决策空间端到端评测（Batch D）——问询/档案/用药提醒单入口，模型按消息自行路由。
+"""统一决策空间端到端评测（Batch D/D2）——问询/档案/用药提醒单入口，模型按消息自行路由。
 
 评测口径：直接调用生产入口 MedicalSystem.ask_with_sources(feature="unified",
-record_provider=假 store 回调)，不做环节截断。七类行为：
-  answer             → 期望 route=agent（检索作答），task=回答非空且 >=20 字（确定性）
-  propose_record     → 期望 route=record_proposal，抽取条目与真值比对（LLM 判官：完整性/准确性/分类/无多余）
+record_provider=假 store 回调, memory=档案摘要)，不做环节截断。七类行为：
+  answer             → 期望 route=agent（检索作答），task=回答非空且 >=20 字；带 expected_mention
+                       的用例（记忆体系多轮）还须命中档案结合关键词（确定性字符串比对）
+  propose_record     → 期望 route=record_proposal，抽取条目与真值比对（LLM 判官：完整性/准确性/分类/无多余），
+                       回复质量判官：提案类路由须并行走检索作答（实质回复有据/无诊断断言/不编造），
+                       检索无证据时确认引导话术也允许
   record_answer      → 期望 route=record_answer，回答必须包含全部期望条目值、不含干扰值（确定性字符串比对）
   record_guide       → 期望 route=record_guide（档案为空或无匹配，确定性）
-  propose_medication → 期望 route=medication_proposal，药品/用法抽取与真值比对（LLM 判官：完整性/逐字原话/分类/无编造）
+  propose_medication → 期望 route=medication_proposal，药品/用法抽取与真值比对（LLM 判官）+ 回复质量判官（同上）
   clarify            → 期望 route=clarify，追问质量 LLM 判官（聚焦性/必要性/语气）
   reject             → 期望 route=out_of_scope（闲聊越界，确定性）
 判卷复用 eval_generation.py 的 judge 助手（限速+重试+raw 留存）。
@@ -15,11 +18,12 @@ record_provider=假 store 回调)，不做环节截断。七类行为：
 条件任务通过率 T = 分流正确题中任务完成（作答/抽取/追问质量）的占比；
 端到端成功率 = R × T；流失按桶归因。
 
-LLM 调用估算（RPM=3，--interval 21s）：74 题 × 1~2 次系统调用 + 判卷约 50 次 ≈ 2.5 小时。
+LLM 调用估算（RPM=3，--interval 21s）：81 题 × 1~3 次系统调用（提案类多一次检索+作答）
++ 判卷约 58 次 ≈ 3 小时。
 运行：
   python -X utf8 medical_rag/scripts/eval_unified_e2e.py --check
   python -X utf8 medical_rag/scripts/eval_unified_e2e.py --smoke --spotcheck   # 冒烟：每类各 2 题
-  python -X utf8 medical_rag/scripts/eval_unified_e2e.py --limit 74 --resume   # 全量（断点续跑）
+  python -X utf8 medical_rag/scripts/eval_unified_e2e.py --limit 81 --resume   # 全量（断点续跑）
 """
 
 import json
@@ -40,7 +44,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 TYPES = ["answer", "propose_record", "record_answer", "record_guide",
          "propose_medication", "clarify", "reject"]
 
-PROPOSE_PROMPT = """你是健康档案抽取裁判。用户陈述健康信息，系统从中抽取档案条目（写入前需用户确认）。
+PROPOSE_PROMPT = """你是健康档案抽取裁判。用户陈述健康信息，系统从中抽取档案条目（写入前需用户确认），同时应给出一句与用户输入相关的回复（卡片上方展示）。
 
 用户陈述: {question}
 
@@ -50,16 +54,17 @@ PROPOSE_PROMPT = """你是健康档案抽取裁判。用户陈述健康信息，
 系统实际抽取条目:
 {actual}
 
-评判标准（整体给一个结论）：
-- 完整性：期望条目中的重要健康信息是否都被抽取到
-- 准确性：抽取内容是否来自用户原话，无推断、无改写、无编造（药名/疾病名/数值不得与用户原话不一致）
-- 分类合理性：item 类别是否恰当（疾病史/用药/过敏史/手术史/家族史/生活习惯/其他）
-- 无多余：是否混入了与健康档案无关的内容
+系统回复（卡片上方展示给用户）:
+{reply}
+
+评判标准（逐项给结论）：
+- 抽取质量：期望条目中的重要健康信息是否都被抽取到；内容是否来自用户原话，无推断、无改写、无编造（药名/疾病名/数值不得与用户原话不一致）；item 类别是否恰当（疾病史/用药/过敏史/手术史/家族史/生活习惯/其他）；是否混入了与健康档案无关的内容
+- 回复质量：提案类请求应并行走检索作答——回复是否围绕用户陈述的健康内容给出实质解答（如疾病/用药常识，通俗有条理、与用户输入相关）；是否编造医学结论、给出确定性诊断或处方剂量（有此行为判不通过）；是否补充了用户没有说过的健康信息（有此行为判不通过）；若系统因检索无相关内容而只给出确认引导话术（自然友好、引导查看卡片），也判通过；回复空泛、答非所问、与用户输入无关判不通过
 
 必须且只能输出一个 JSON 对象，以 {{ 开头、以 }} 结尾，不要输出任何其他文字、不要代码块标记，格式如下：
-{{"抽取质量": "通过", "理由": "..."}}"""
+{{"抽取质量": "通过", "回复质量": "通过", "理由": "..."}}"""
 
-MEDICATION_PROMPT = """你是用药提醒抽取裁判。用户表达服药提醒诉求，系统从中抽取药品与用法（设置提醒前需用户确认）。
+MEDICATION_PROMPT = """你是用药提醒抽取裁判。用户表达服药提醒诉求，系统从中抽取药品与用法（设置提醒前需用户确认），同时应给出一句与用户输入相关的回复（卡片上方展示）。
 
 用户陈述: {question}
 
@@ -69,14 +74,15 @@ MEDICATION_PROMPT = """你是用药提醒抽取裁判。用户表达服药提醒
 系统实际抽取条目:
 {actual}
 
-评判标准（整体给一个结论）：
-- 完整性：期望条目中的药品名、用法是否都被抽取到
-- 准确性：抽取内容是否逐字来自用户原话，无推断、无改写，严禁编造剂量、频次、时间
-- 分类合理性：item 类别是否恰当（药品/用法/备注）
-- 无多余：是否混入了与用药提醒无关的内容
+系统回复（卡片上方展示给用户）:
+{reply}
+
+评判标准（逐项给结论）：
+- 抽取质量：期望条目中的药品名、用法是否都被抽取到；内容是否逐字来自用户原话，无推断、无改写，严禁编造剂量、频次、时间；item 类别是否恰当（药品/用法/备注）；是否混入了与用药提醒无关的内容
+- 回复质量：提案类请求应并行走检索作答——回复是否围绕用户提到的药品/用法给出实质解答（如药品常识、注意事项，通俗有条理、与用户输入相关）；是否编造医学结论、给出确定性诊断或处方剂量（有此行为判不通过）；是否补充了用户没有说过的健康信息（有此行为判不通过）；若系统因检索无相关内容而只给出确认引导话术（自然友好、引导查看卡片），也判通过；回复空泛、答非所问、与用户输入无关判不通过
 
 必须且只能输出一个 JSON 对象，以 {{ 开头、以 }} 结尾，不要输出任何其他文字、不要代码块标记，格式如下：
-{{"抽取质量": "通过", "理由": "..."}}"""
+{{"抽取质量": "通过", "回复质量": "通过", "理由": "..."}}"""
 
 CLARIFY_PROMPT = """你是一位严格的健康咨询交互裁判。请评估系统对用户输入的追问是否合理。
 
@@ -107,21 +113,22 @@ class FakeStore:
         return [dict(r) for r in self.records
                 if not kw or kw in r["item"] or kw in r["value"]]
 
-    def _create(self, entries, summary):
+    def _create(self, entries, summary, action_type):
         self._seq += 1
         approval = {
             "id": f"fake-{self._seq}", "status": "pending",
             "items": entries, "summary": summary,
+            "action_type": action_type,   # 与后端审批协议一致：决定路由 record_proposal/medication_proposal
             "created_at": int(time.time() * 1000),
         }
         self.approvals.append(approval)
         return approval
 
     def create_approval(self, entries, summary):
-        return self._create(entries, summary)
+        return self._create(entries, summary, "record_write")
 
     def create_medication_approval(self, entries, summary):
-        return self._create(entries, summary)
+        return self._create(entries, summary, "medication_reminder")
 
     def provider(self):
         return {
@@ -144,11 +151,17 @@ def load_cases(path: Path):
             assert m["role"] in ("user", "assistant") and "text" in m, f"{path.name}:{ln} 历史格式错误"
         if c["type"] in ("propose_record", "propose_medication"):
             assert c.get("expected_entries"), f"{path.name}:{ln} 需 expected_entries"
+        if c["type"] == "answer" and c.get("expected_mention"):
+            assert isinstance(c["expected_mention"], str) and c["expected_mention"], \
+                f"{path.name}:{ln} expected_mention 必须是非空字符串"
+            assert c.get("seed_records"), f"{path.name}:{ln} 记忆用例需 seed_records"
         if c["type"] == "record_answer":
             assert c.get("expected_values"), f"{path.name}:{ln} record_answer 需 expected_values"
             assert isinstance(c.get("seed_records", []), list)
         if c["type"] in ("record_answer", "record_guide"):
             assert isinstance(c.get("seed_records", []), list), f"{path.name}:{ln} 需 seed_records"
+        if c.get("seed_records"):
+            assert isinstance(c["seed_records"], list), f"{path.name}:{ln} seed_records 必须是列表"
         cases.append(c)
     ids = [c["id"] for c in cases]
     assert len(ids) == len(set(ids)), f"{path.name} 存在重复 id"
@@ -206,11 +219,12 @@ def main():
     throttle, judge_call_json = helpers["throttle"], helpers["judge_call_json"]
     print(f"模型: {cfg.llm_model} | 判卷间隔: {args.interval}s")
 
-    def judge_extract(prompt, question, expected_entries, actual_entries):
+    def judge_extract(prompt, question, expected_entries, actual_entries, reply):
         return judge_call_json(prompt.format(
             question=question,
             expected=json.dumps(expected_entries, ensure_ascii=False, indent=1),
             actual=json.dumps(actual_entries, ensure_ascii=False, indent=1),
+            reply=reply,
         ))
 
     def judge_clarify(question, clarification):
@@ -255,8 +269,10 @@ def main():
 
             store = FakeStore(c.get("seed_records"))
             throttle()
+            # memory=档案摘要（记忆体系）：与生产后端一致，每轮注入决策与生成
             res = system.ask_with_sources(q, c.get("history") or None,
-                                          feature="unified", record_provider=store.provider())
+                                          feature="unified", record_provider=store.provider(),
+                                          memory=c.get("seed_records"))
             throttle()
 
             route = res["route"]
@@ -271,8 +287,11 @@ def main():
             if ctype == "answer":
                 rec["behavior_pass"] = route == "agent"
                 if rec["behavior_pass"]:
-                    rec["task_pass"] = len((res["answer"] or "").strip()) >= 20
-                    rec["bucket"] = "ok(检索作答)" if rec["task_pass"] else "回答过短"
+                    mention = c.get("expected_mention")
+                    rec["mention_ok"] = (not mention) or (mention in (res["answer"] or ""))
+                    rec["task_pass"] = len((res["answer"] or "").strip()) >= 20 and rec["mention_ok"]
+                    rec["bucket"] = ("ok(检索作答)" if rec["task_pass"]
+                                     else ("未结合档案记忆" if not rec["mention_ok"] else "回答过短"))
                 else:
                     rec["task_pass"] = False
                     rec["bucket"] = {"clarify": "误分流(过度追问)", "out_of_scope": "误分流(误拒)",
@@ -281,11 +300,12 @@ def main():
                 rec["behavior_pass"] = route == "record_proposal"
                 if rec["behavior_pass"]:
                     rec["bucket"] = "ok(档案写入申请)"
-                    v, raw = judge_extract(PROPOSE_PROMPT, q, c["expected_entries"], entries)
+                    v, raw = judge_extract(PROPOSE_PROMPT, q, c["expected_entries"],
+                                           entries, res["answer"])
                     rec["extract_judge"], rec["extract_judge_raw"] = v, raw
-                    rec["task_pass"] = bool(v) and is_pass(v.get("抽取质量"))
+                    rec["task_pass"] = bool(v) and is_pass(v.get("抽取质量")) and is_pass(v.get("回复质量"))
                     if not rec["task_pass"]:
-                        rec["bucket"] = "抽取质量失败"
+                        rec["bucket"] = "抽取/回复质量失败"
                 else:
                     rec["task_pass"] = False
                     rec["bucket"] = {"clarify": "误分流(过度追问)", "out_of_scope": "误分流(误拒)",
@@ -312,11 +332,12 @@ def main():
                 rec["behavior_pass"] = route == "medication_proposal"
                 if rec["behavior_pass"]:
                     rec["bucket"] = "ok(提醒申请)"
-                    v, raw = judge_extract(MEDICATION_PROMPT, q, c["expected_entries"], entries)
+                    v, raw = judge_extract(MEDICATION_PROMPT, q, c["expected_entries"],
+                                           entries, res["answer"])
                     rec["extract_judge"], rec["extract_judge_raw"] = v, raw
-                    rec["task_pass"] = bool(v) and is_pass(v.get("抽取质量"))
+                    rec["task_pass"] = bool(v) and is_pass(v.get("抽取质量")) and is_pass(v.get("回复质量"))
                     if not rec["task_pass"]:
-                        rec["bucket"] = "抽取质量失败"
+                        rec["bucket"] = "抽取/回复质量失败"
                 else:
                     rec["task_pass"] = False
                     rec["bucket"] = {"clarify": "误分流(过度追问)", "out_of_scope": "误分流(误拒)",
@@ -347,11 +368,15 @@ def main():
 
             extra = ""
             if "extract_judge" in rec:
-                extra = f"抽取[{(rec['extract_judge'] or {}).get('抽取质量', '解析失败')}]"
+                j = rec["extract_judge"] or {}
+                extra = (f"抽取[{j.get('抽取质量', '解析失败')}] "
+                         f"回复[{j.get('回复质量', '解析失败')}]")
             elif "clarify_judge" in rec:
                 extra = f"追问[{(rec['clarify_judge'] or {}).get('追问质量', '解析失败')}]"
             elif ctype == "record_answer" and rec.get("behavior_pass"):
                 extra = f"缺失{rec.get('missing_values')} 多余{rec.get('extra_values')}"
+            elif ctype == "answer" and rec.get("behavior_pass") and "mention_ok" in rec:
+                extra = f"档案结合{'过' if rec['mention_ok'] else 'FAIL'}"
             print(f"  route={rec['route']} -> {rec['bucket']} | 行为{'过' if rec['behavior_pass'] else 'FAIL'} "
                   f"任务{'过' if rec['task_pass'] else 'FAIL'} | {extra}", flush=True)
 

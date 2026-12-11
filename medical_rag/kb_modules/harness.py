@@ -33,8 +33,9 @@ class RunContext:
     reject_reason: str = ""                      # 拒答原因
     record_entries: list = field(default_factory=list)  # 档案查询命中的条目（Batch C）
     record_queried: bool = False                 # 本轮是否已查询过档案
-    proposal: dict = None                        # 档案写入审批（propose_record_write 产出）
-    record_provider: dict = None                 # per-request 档案工具回调（查询/建审批）
+    proposal: dict = None                        # 动作类审批（propose_record_write / propose_medication_reminder 产出）
+    record_provider: dict = None                 # per-request 档案/用药提醒工具回调（查询/建审批）
+    record_memory: list = field(default_factory=list)  # 用户健康档案摘要（Batch D 记忆体系：决策与生成注入）
 
 
 @dataclass

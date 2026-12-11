@@ -6,6 +6,11 @@
 - 新增 propose_medication 9 题（提醒诉求 + 抽取真值）、用药提醒 clarify 2 题（药名缺失）、
   档案 propose 1 题（仅陈述用药无提醒诉求，反向对照：不得提议提醒）
 - 新增 answer 2 题（快速问询）
+- Batch D2 追加（2026-12-11）：
+  - 提案并行检索 4 题：陈述健康信息且带咨询诉求，期望卡片 + 检索作答同时出现
+  - 记忆体系多轮 3 题：seed_records（注入 memory）+ 对话历史，追问不含关键词，
+    回答须结合档案命中 expected_mention；record_answer/record_guide 题带 seed_records，
+    在 memory 注入后天然成为"档案查询仍走 query_record"的守卫用例
 """
 import json
 from pathlib import Path
@@ -76,6 +81,34 @@ add("陈述无提醒诉求", "propose_record", "我最近在吃阿莫西林。",
 add("儿童发热", "answer", "孩子发烧38度怎么办？")
 add("糖尿病症状", "answer", "糖尿病有哪些症状？")
 
+# ---- Batch D2：提案并行检索（4 题）——陈述健康信息且带咨询诉求，卡片 + 检索作答并行 ----
+add("高血压咨询登记", "propose_record", "我有高血压，平时要注意什么？",
+    expected_entries=[{"item": "疾病史", "value": "高血压"}])
+add("青霉素过敏咨询", "propose_record", "我对青霉素过敏，吃头孢可以吗？",
+    expected_entries=[{"item": "过敏史", "value": "青霉素"}])
+add("阿司匹林咨询登记", "propose_record", "我一直在吃阿司匹林，这个药有什么要注意的？",
+    expected_entries=[{"item": "用药", "value": "阿司匹林"}])
+add("氨氯地平提醒咨询", "propose_medication", "我每天吃氨氯地平，老忘记吃，这个药有什么副作用吗？",
+    expected_entries=[{"item": "药品", "value": "氨氯地平"}, {"item": "用法", "value": "每天"}])
+
+# ---- Batch D2：记忆体系多轮（3 题）——seed_records 注入 memory + 对话历史，
+#      追问本身不含关键词，回答须结合档案命中 expected_mention ----
+add("记忆高血压注意", "answer", "那我平时要注意什么？",
+    history=[{"role": "user", "text": "我有高血压。"},
+             {"role": "assistant", "text": "已了解您有高血压病史，确认后会写入您的健康档案，请查看下方卡片。"}],
+    seed_records=[{"item": "疾病史", "value": "高血压"}],
+    expected_mention="高血压")
+add("记忆阿司匹林用法", "answer", "我这样吃药行吗？",
+    history=[{"role": "user", "text": "我每天睡前吃一片阿司匹林。"},
+             {"role": "assistant", "text": "已了解您每天睡前服用一片阿司匹林，确认后会写入您的健康档案。"}],
+    seed_records=[{"item": "用药", "value": "阿司匹林"}, {"item": "用法", "value": "每天睡前吃一片"}],
+    expected_mention="阿司匹林")
+add("记忆慢病注意", "answer", "我这种病平时要注意什么？",
+    history=[{"role": "user", "text": "我有高血压，在吃氨氯地平。"},
+             {"role": "assistant", "text": "已了解您有高血压病史并服用氨氯地平，确认后会写入您的健康档案。"}],
+    seed_records=[{"item": "疾病史", "value": "高血压"}, {"item": "用药", "value": "氨氯地平"}],
+    expected_mention="高血压")
+
 # 校验
 ids = [c["id"] for c in cases]
 assert len(ids) == len(set(ids)), "重复 id"
@@ -88,6 +121,8 @@ for c in cases:
         assert c.get("expected_values") and isinstance(c.get("seed_records"), list), c["id"]
     if c["type"] == "record_guide":
         assert isinstance(c.get("seed_records"), list), c["id"]
+    if c.get("expected_mention"):
+        assert c["type"] == "answer" and c.get("seed_records") and c.get("history"), c["id"]
 
 with OUT.open("w", encoding="utf-8") as f:
     for c in cases:

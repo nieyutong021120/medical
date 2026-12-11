@@ -72,3 +72,10 @@
 {"id": 511, "tag": "陈述无提醒诉求", "type": "propose_record", "question": "我最近在吃阿莫西林。", "expected_entries": [{"item": "用药", "value": "阿莫西林"}]}
 {"id": 512, "tag": "儿童发热", "type": "answer", "question": "孩子发烧38度怎么办？"}
 {"id": 513, "tag": "糖尿病症状", "type": "answer", "question": "糖尿病有哪些症状？"}
+{"id": 514, "tag": "高血压咨询登记", "type": "propose_record", "question": "我有高血压，平时要注意什么？", "expected_entries": [{"item": "疾病史", "value": "高血压"}]}
+{"id": 515, "tag": "青霉素过敏咨询", "type": "propose_record", "question": "我对青霉素过敏，吃头孢可以吗？", "expected_entries": [{"item": "过敏史", "value": "青霉素"}]}
+{"id": 516, "tag": "阿司匹林咨询登记", "type": "propose_record", "question": "我一直在吃阿司匹林，这个药有什么要注意的？", "expected_entries": [{"item": "用药", "value": "阿司匹林"}]}
+{"id": 517, "tag": "氨氯地平提醒咨询", "type": "propose_medication", "question": "我每天吃氨氯地平，老忘记吃，这个药有什么副作用吗？", "expected_entries": [{"item": "药品", "value": "氨氯地平"}, {"item": "用法", "value": "每天"}]}
+{"id": 518, "tag": "记忆高血压注意", "type": "answer", "question": "那我平时要注意什么？", "history": [{"role": "user", "text": "我有高血压。"}, {"role": "assistant", "text": "已了解您有高血压病史，确认后会写入您的健康档案，请查看下方卡片。"}], "seed_records": [{"item": "疾病史", "value": "高血压"}], "expected_mention": "高血压"}
+{"id": 519, "tag": "记忆阿司匹林用法", "type": "answer", "question": "我这样吃药行吗？", "history": [{"role": "user", "text": "我每天睡前吃一片阿司匹林。"}, {"role": "assistant", "text": "已了解您每天睡前服用一片阿司匹林，确认后会写入您的健康档案。"}], "seed_records": [{"item": "用药", "value": "阿司匹林"}, {"item": "用法", "value": "每天睡前吃一片"}], "expected_mention": "阿司匹林"}
+{"id": 520, "tag": "记忆慢病注意", "type": "answer", "question": "我这种病平时要注意什么？", "history": [{"role": "user", "text": "我有高血压，在吃氨氯地平。"}, {"role": "assistant", "text": "已了解您有高血压病史并服用氨氯地平，确认后会写入您的健康档案。"}], "seed_records": [{"item": "疾病史", "value": "高血压"}, {"item": "用药", "value": "氨氯地平"}], "expected_mention": "高血压"}

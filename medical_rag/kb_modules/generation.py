@@ -6,6 +6,7 @@
 - 溯源不再拼进answer文本，由后端以结构化sources返回，前端渲染卡片
 - 免责声明仍由代码确定性提供（DISCLAIMER常量），不依赖LLM自觉
 - 安全约束：不做确定性诊断、不给处方剂量、建议就医
+- 记忆体系：用户健康档案摘要经 memory 参数注入 prompt，实现个性化作答（医学结论仍以检索证据为准）
 """
 
 import os
@@ -94,11 +95,19 @@ class GenerationModule:
         return "近期对话历史（仅供理解上下文，回答仍须依据参考问答）:\n" + "\n".join(lines) + "\n"
 
     # ------------------------------------------------------------------ #
+    def _memory_block(self, memory) -> str:
+        """用户健康档案摘要（记忆体系）：注入生成 prompt，支持个性化作答；无档案返回空串。"""
+        if not memory:
+            return ""
+        lines = [f"· {e.get('item', '')}：{e.get('value', '')}" for e in memory]
+        return "用户健康档案（已登记条目，可结合做个性化）:\n" + "\n".join(lines) + "\n"
+
+    # ------------------------------------------------------------------ #
     def _answer_prompt(self) -> ChatPromptTemplate:
         return ChatPromptTemplate.from_template("""
 你是一位专业、严谨、有同理心的医疗健康助手。请严格依据下方检索到的参考问答回答用户问题。
 
-{history_block}
+{history_block}{memory_block}
 用户问题: {question}
 
 检索到的参考问答:
@@ -108,26 +117,64 @@ class GenerationModule:
 - 综合参考问答给出通俗、有条理的回答，可分点说明
 - 不得编造参考问答之外的医学结论；参考未覆盖的部分如实说明"现有参考资料未涉及"
 - 不做确定性诊断（如"你患的就是XX病"），不给出处方药的具体剂量用法
+- 用户健康档案（如有）可结合进回答做个性化（如"结合您档案中的高血压史"）；但不得声称档案中未记载的信息已登记在档案中，医学结论仍须来自参考问答
 - 急救提醒必须一字不改地使用固定句式："如出现剧烈胸痛、呼吸困难、意识障碍、大量出血等急重表现，请立即就医或拨打120"；不得改写或增删该句式中的症状，也不得把参考问答中未提及的疾病与急重症状建立联系
 - 回答结尾必须（不允许省略）使用固定收尾句："建议您必要时到XX科就诊，由医生进一步评估"（XX 填写参考问答支持的科室名，无明确科室时写"相应科室"）
 - 不要提及"参考1/参考2"等编号，直接组织成自然回答
 
 回答:""")
 
-    def _chain(self, context: str, history_block: str = ""):
+    def _chain(self, context: str, history_block: str = "", memory_block: str = ""):
         return (
             # 旧：{"question": RunnablePassthrough(), "context": lambda _: context}（无历史变量）
             {"question": RunnablePassthrough(), "context": lambda _: context,
-             "history_block": lambda _: history_block}
+             "history_block": lambda _: history_block,
+             "memory_block": lambda _: memory_block}
             | self._answer_prompt() | self.llm | StrOutputParser()
         )
 
-    def generate_answer(self, query: str, chunks: List[Document], history=None) -> str:
+    def generate_answer(self, query: str, chunks: List[Document], history=None,
+                        memory=None) -> str:
         # 旧：answer + _build_citations(chunks) + DISCLAIMER（溯源改为结构化sources由后端返回）
         # 旧：return self._chain(self._build_context(chunks)).invoke(query)（单轮）
-        return self._chain(self._build_context(chunks), self._history_block(history)).invoke(query)
+        return self._chain(self._build_context(chunks),
+                           self._history_block(history),
+                           self._memory_block(memory)).invoke(query)
 
-    def generate_answer_stream(self, query: str, chunks: List[Document], history=None):
+    def generate_answer_stream(self, query: str, chunks: List[Document], history=None,
+                               memory=None):
         # 旧：for chunk in self._chain(self._build_context(chunks)).stream(query)（单轮）
-        for chunk in self._chain(self._build_context(chunks), self._history_block(history)).stream(query):
+        for chunk in self._chain(self._build_context(chunks),
+                                 self._history_block(history),
+                                 self._memory_block(memory)).stream(query):
             yield chunk
+
+    # ------------------------------------------------------------------ #
+    def _proposal_prompt(self) -> ChatPromptTemplate:
+        """提案类路由（档案写入/用药提醒）的确认引导回复 prompt。"""
+        return ChatPromptTemplate.from_template("""
+你是医疗健康助手的回复生成器。用户刚才的输入已被系统识别为可执行动作，并整理成待确认条目（条目显示在确认卡片上，由用户点卡片按钮确认）。请生成一句简短、自然、友好的确认引导回复。
+
+动作类型: {kind_text}
+用户输入: {question}
+待确认条目: {entries_text}
+
+要求:
+- 先自然确认你理解了用户的话，可简要复述关键信息
+- 再说明接下来会发生什么（{kind_text}），引导用户查看下方卡片并确认
+- 1~2 句话，不超过 60 字
+- 严禁提供任何医学建议、诊断、治疗或用药指导；严禁补充用户没有说过的信息
+
+回复:""")
+
+    def generate_proposal_reply(self, kind: str, question: str, entries: list) -> str:
+        """生成提案确认引导回复。kind: record（写入档案）/ medication（设置用药提醒）。"""
+        kind_text = "将条目写入健康档案" if kind == "record" else "设置用药提醒"
+        entries_text = "、".join(
+            f"{e.get('item', '')}:{e.get('value', '')}" for e in (entries or []))
+        prompt = self._proposal_prompt()
+        return (prompt | self.llm | StrOutputParser()).invoke({
+            "kind_text": kind_text,
+            "question": question,
+            "entries_text": entries_text,
+        })

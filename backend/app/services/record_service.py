@@ -87,3 +87,8 @@ def decide(user_id: str, approval_id: str, decision: str):
 
 def list_pending(user_id: str) -> list:
     return db.list_pending_approvals(user_id)
+
+
+def get_user_records(user_id: str) -> list:
+    """用户已登记档案条目（记忆体系）：注入决策与生成，供个性化作答与检索词构造。"""
+    return db.query_records(user_id, None)

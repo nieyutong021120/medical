@@ -6,7 +6,9 @@
   新增功能 = 新增 FeatureSpec + 注册工具，引擎零改动。
 - 每轮 = 1 次 LLM 调用。模型调用工具 = 继续执行；不再调用 = 宣告终结；
   终结型工具由工具定义声明 action（终结动作）与 valid（载荷有效性校验），
-  执行成功且载荷有效即终结（如 ask_clarification→clarify、propose_record_write→propose_record）。
+  执行成功且载荷有效即终结（如 ask_clarification→clarify、reject→reject）；
+  动作类提案工具（档案写入/用药提醒）非终结：提案后继续检索，兜底动作 answer_proposal
+  把"卡片 + 检索作答"并行交付。
 - LLM 自由文本不作医学回答：医疗回答永远由外层基于检索证据生成（防幻觉）。
 - 检索空结果不回退快速路径：空观察反馈给 LLM，由它决定换词重搜还是追问（用户确认）。
 - 事件：decision/tool_call/terminate 经 sink 落线程事件流（审计/断点重放）；
@@ -15,6 +17,9 @@
 Batch D 统一入口（2026-12-11）：问询/档案/用药提醒三入口合一。UNIFIED_SPEC 单一决策空间
 （6 工具），模型在单条消息内自行路由：问询检索/档案登记提议/档案查询/用药提醒提议/澄清/拒答；
 档案写入与用药提醒均走审批协议（动作类先审批后执行，不会自动生效）。
+Batch D2 提案并行检索 + 记忆体系：提案工具非终结（提案后继续检索，answer_proposal 并行交付
+"卡片 + 检索作答"）；用户健康档案摘要经 record_memory 注入决策（上下文/检索词/防重复提议）
+与生成（个性化作答），档案查询类问题仍必须走 query_record。
 """
 
 import json
@@ -34,22 +39,23 @@ UNIFIED_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"健�
 
 决策选项：
 1. 健康问询：用户咨询症状/疾病/药品知识（如"孩子发烧38度怎么办"），调用 search_medical_qa 检索；检索结果足以支撑回答后停止调用工具，系统会基于检索结果生成最终回答。
-2. 档案登记：用户主动陈述健康信息（疾病史、用药、过敏史、手术史、生活习惯等）时，调用 propose_record_write 提出写入申请。写入需经用户确认，不会自动落库。
+2. 档案登记：用户主动陈述健康信息（疾病史、用药、过敏史、手术史、生活习惯等）时，调用 propose_record_write 提出写入申请（写入需经用户确认，不会自动落库）。提出申请后，应继续调用 search_medical_qa 检索用户陈述的健康内容（如疾病、药物）相关知识，在确认卡片之外给用户一份基于检索的回复；检索到足够内容后停止调用工具。
 3. 档案查询：用户询问档案中已有的内容（如"我吃的什么药""我有什么过敏史"）时，调用 query_record 按关键词查询；查询结果足以回答用户后，停止调用工具。
-4. 用药提醒：用户表达服药提醒诉求（如"总是忘记吃药""提醒我按时吃降压药"）时，调用 propose_medication_reminder 提出提醒设置申请，设置需经用户确认。用户仅陈述"正在吃什么药"而没有提醒诉求时，走档案登记（propose_record_write），不要提议用药提醒。
+4. 用药提醒：用户表达服药提醒诉求（如"总是忘记吃药""提醒我按时吃降压药"）时，调用 propose_medication_reminder 提出提醒设置申请（设置需经用户确认）。提出申请后，应继续调用 search_medical_qa 检索该药品/用法相关知识作答；检索到足够内容后停止调用工具。用户仅陈述"正在吃什么药"而没有提醒诉求时，走档案登记（propose_record_write），不要提议用药提醒。
 5. 澄清反问：用户问题缺少关键信息（症状部位、持续时间、诱因、伴随症状）时，调用 ask_clarification 提出一个最关键的澄清问题，调用后本轮结束。
 6. 越界拒答：用户输入与医疗健康无关（闲聊、天气、写诗、编程等），或要求诊断、开处方等超出能力范围时，调用 reject 拒绝。
 
 你有六个工具：
 1. search_medical_qa：检索医疗问答知识库。凡需要给出医疗回答，必须先检索，严禁凭自身知识直接回答医学问题。
 2. query_record：按关键词查询用户健康档案。keyword 为检索词（如"用药""过敏史"），返回档案中匹配的记录。
-3. propose_record_write：提出档案写入申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 疾病史/用药/过敏史/手术史/家族史/生活习惯/其他；value 必须逐字来自用户原话。调用后本轮立即结束。
-4. propose_medication_reminder：提出用药提醒设置申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 药品/用法/备注；value 必须来自用户原话，不要编造剂量或频次。调用后本轮立即结束。
+3. propose_record_write：提出档案写入申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 疾病史/用药/过敏史/手术史/家族史/生活习惯/其他；value 必须逐字来自用户原话。调用成功后应继续调用 search_medical_qa 检索相关内容作答。
+4. propose_medication_reminder：提出用药提醒设置申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 药品/用法/备注；value 必须来自用户原话，不要编造剂量或频次。调用成功后应继续调用 search_medical_qa 检索相关内容作答。
 5. ask_clarification：向用户提出一个最关键的澄清问题。一次只问一个信息点（一句话、一个问号），即使缺失多个信息也只问你当前最需要的那一个；禁止在同一个反问中罗列多个问题、多个信息点或选项清单。语气友好。调用后本轮立即结束。
 6. reject：拒绝回答。reason 为简短原因（不超过 30 字）。
 
 决策规则：
 - 结合对话历史理解当前问题；传给 search_medical_qa 的 query 必须自包含、使用规范医学词汇。
+- 用户消息中若附有"用户健康档案摘要"（已登记条目），仅用于：①理解上下文（如用户说"这个药""我的病"时对应摘要中的药名/疾病）；②辅助构造检索词（如用户问"我平时要注意什么"且摘要中有高血压史，检索"高血压 注意事项"）；③避免对摘要已有条目重复提议写入。用户询问"档案里有什么"类问题（如"我吃的什么药""我有高血压吗"）时，仍必须调用 query_record 查询作答，不得仅凭摘要直接回答。
 - 若一句话同时包含身体不适/医疗诉求和其他请求（如问天气、写东西），优先按医疗意图处理（医疗安全优先）；仅当整句核心任务与医疗健康无关且不含求助症状时，才调用 reject。
 - 若当前问题是对你上一轮澄清追问的补充回答（结合对话历史判断，如只回答"阵发性，早上明显"），应直接检索作答，不要再追问。
 - 若用户对上一轮澄清追问的回复仍然模糊、未提供新的有效信息（如"说不好""反正就是不舒服""都有点吧"），不得替用户假定任何具体症状或疾病来检索作答；应再次调用 ask_clarification 追问最关键的一个信息点（仍然一次只问一个问题）。
@@ -72,6 +78,8 @@ class FeatureSpec:
 
 
 def _unified_fallback(ctx) -> str:
+    if ctx.proposal:
+        return "answer_proposal"   # 动作类提案：卡片 + 检索作答并行交付
     if ctx.chunks:
         return "answer"
     if ctx.record_entries:
@@ -114,7 +122,8 @@ def format_record_answer(entries: list) -> str:
 def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int = 5):
     """注册统一决策空间的全部工具：
     检索/澄清/拒答（原问询）、档案查询/写入提议（原档案）、用药提醒提议（Batch D 新增）。
-    动作类工具（档案写入/用药提醒）均为终结型：产出审批申请后立即终结，由前端审批卡确认。"""
+    动作类提案工具（档案写入/用药提醒）非终结：产出审批申请后循环继续（模型再检索作答），
+    循环自然终结时由兜底动作 answer_proposal 交付"卡片 + 检索作答"并行结果。"""
 
     def build_search(ctx: RunContext):
         def search_medical_qa(query: str, top_k: int = 5) -> str:
@@ -192,7 +201,7 @@ def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int
                 return "错误：当前环境未提供审批创建能力。"
             summary = "、".join(f"{e['value']}（{e['item']}）" for e in norm)
             ctx.proposal = create_fn(norm, summary)
-            return "档案写入申请已创建，等待用户确认。"
+            return "档案写入申请已创建（用户在确认卡上决定是否写入）。请继续调用 search_medical_qa 检索相关内容作答。"
         return propose_record_write
 
     def build_propose_medication(ctx: RunContext):
@@ -221,7 +230,7 @@ def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int
                 return "错误：当前环境未提供用药提醒审批能力。"
             summary = "、".join(e["value"] for e in norm)
             ctx.proposal = create_fn(norm, summary)
-            return "用药提醒设置申请已创建，等待用户确认。"
+            return "用药提醒设置申请已创建（用户在确认卡上决定是否设置）。请继续调用 search_medical_qa 检索相关内容作答。"
         return propose_medication_reminder
 
     registry.register(Tool(
@@ -260,10 +269,8 @@ def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int
         description="提出档案写入申请（需用户确认后才真正写入，不会自动落库）。"
                     "entries_json 为 JSON 数组字符串，每条 {\"item\": 类别, \"value\": 内容}；"
                     "item 只能是 疾病史/用药/过敏史/手术史/家族史/生活习惯/其他；"
-                    "value 必须逐字来自用户原话。调用后本轮立即结束。",
-        terminal=True,
-        action="propose_record",
-        valid=lambda ctx: bool(ctx.proposal),
+                    "value 必须逐字来自用户原话。调用成功后应继续调用 search_medical_qa 检索相关内容作答。",
+        terminal=False,
         build=build_propose_record,
     ))
     registry.register(Tool(
@@ -272,10 +279,9 @@ def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int
                     "entries_json 为 JSON 数组字符串，每条 {\"item\": 类别, \"value\": 内容}；"
                     "item 只能是 药品/用法/备注；value 必须来自用户原话，严禁编造剂量或频次。"
                     "仅当用户表达服药提醒诉求（如\"总是忘记吃药\"\"提醒我按时吃\"）时调用；"
-                    "用户仅陈述在吃什么药而没有提醒诉求时，改用 propose_record_write。调用后本轮立即结束。",
-        terminal=True,
-        action="propose_medication",
-        valid=lambda ctx: bool(ctx.proposal),
+                    "用户仅陈述在吃什么药而没有提醒诉求时，改用 propose_record_write。"
+                    "调用成功后应继续调用 search_medical_qa 检索相关内容作答。",
+        terminal=False,
         build=build_propose_medication,
     ))
 
@@ -303,21 +309,25 @@ class AgentLoop:
 
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _user_content(question: str, history: List[dict], prior_clarification: str) -> str:
-        """组装用户消息：prior_clarification 背景 + 对话历史 + 当前问题。"""
-        if prior_clarification or history:
-            parts = []
-            if prior_clarification:
-                parts.append(
-                    f"[背景] 你上一轮曾向用户追问: {prior_clarification}。用户已补充回答。"
-                    f"请先核对追问的关键信息是否已获得，再决定下一步。"
-                )
-            if history:
-                lines = [
-                    ("用户" if m["role"] == "user" else "助手") + ": " + m["text"]
-                    for m in history
-                ]
-                parts.append("对话历史:\n" + "\n".join(lines))
+    def _user_content(question: str, history: List[dict], prior_clarification: str,
+                      memory: List[dict] = None) -> str:
+        """组装用户消息：档案摘要（记忆体系）+ prior_clarification 背景 + 对话历史 + 当前问题。"""
+        parts = []
+        if memory:
+            lines = [f"· {e.get('item', '')}：{e.get('value', '')}" for e in memory]
+            parts.append("用户健康档案摘要（已登记条目，仅作背景参考）:\n" + "\n".join(lines))
+        if prior_clarification:
+            parts.append(
+                f"[背景] 你上一轮曾向用户追问: {prior_clarification}。用户已补充回答。"
+                f"请先核对追问的关键信息是否已获得，再决定下一步。"
+            )
+        if history:
+            lines = [
+                ("用户" if m["role"] == "user" else "助手") + ": " + m["text"]
+                for m in history
+            ]
+            parts.append("对话历史:\n" + "\n".join(lines))
+        if parts:
             parts.append("当前问题: " + question)
             return "\n\n".join(parts)
         return question
@@ -332,7 +342,7 @@ class AgentLoop:
                       "record_entries":[…],"proposal":{…}}
         sink：事件回调（decision/tool_call/terminate 落线程事件流）。
         prior_clarification：上一轮追问内容（线程挂起恢复时注入）。
-        ctx_extra：per-run 私有状态扩展（如档案工具的 per-request 回调，防并发串扰）。"""
+        ctx_extra：per-run 私有状态扩展（如档案工具的 per-request 回调与档案摘要记忆，防并发串扰）。"""
         ctx = RunContext(question=question, history=history or [], **(ctx_extra or {}))
         bound = self.registry.bind(spec.tools, ctx)
         llm_with_tools = self.llm.bind_tools(list(bound.values()))
@@ -340,7 +350,8 @@ class AgentLoop:
         system_content = spec.system_prompt.replace("{max_iterations}", str(spec.max_iterations))
         messages = [
             SystemMessage(content=system_content),
-            HumanMessage(content=self._user_content(question, history, prior_clarification)),
+            HumanMessage(content=self._user_content(
+                question, history, prior_clarification, ctx.record_memory)),
         ]
 
         def emit(kind: str, **payload):
@@ -384,7 +395,7 @@ class AgentLoop:
                     return
 
         # 终结判定（循环自然结束）：按功能模板的兜底规则定动作
-        # （统一：有检索证据→作答；查到档案条目→档案作答；否则兜底澄清）
+        # （统一：有提案→卡片+检索作答并行；有检索证据→作答；查到档案条目→档案作答；否则兜底澄清）
         action = (spec.fallback(ctx) if spec.fallback
                   else ("answer" if ctx.chunks else "clarify"))
         emit("terminate", action=action,
