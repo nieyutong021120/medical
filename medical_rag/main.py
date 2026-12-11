@@ -53,13 +53,13 @@ def _reject_answer(reason: str) -> str:
     return REJECT_ANSWER_SKELETON.format(reason=f"（{r}）" if r else "")
 
 
-def _generate_guarded(generate_fn, *args):
+def _generate_guarded(generate_fn, *args, **kwargs):
     """生成兜底：LLM 偶发返回空/过短回答时重试一次，仍失败返回 None（由调用方回退固定话术）。"""
-    answer = generate_fn(*args)
+    answer = generate_fn(*args, **kwargs)
     if answer and len(answer.strip()) >= 20:
         return answer
     logger.warning("生成回答为空或过短，重试一次")
-    answer = generate_fn(*args)
+    answer = generate_fn(*args, **kwargs)
     if answer and len(answer.strip()) >= 20:
         return answer
     logger.warning("生成重试仍为空或过短，回退固定话术")
