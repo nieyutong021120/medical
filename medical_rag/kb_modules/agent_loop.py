@@ -11,6 +11,10 @@
 - 检索空结果不回退快速路径：空观察反馈给 LLM，由它决定换词重搜还是追问（用户确认）。
 - 事件：decision/tool_call/terminate 经 sink 落线程事件流（审计/断点重放）；
   tool 事件同时 yield 给上层透传 SSE（前端展示工具轨迹，由后端落库避免双写）。
+
+Batch D 统一入口（2026-12-11）：问询/档案/用药提醒三入口合一。UNIFIED_SPEC 单一决策空间
+（6 工具），模型在单条消息内自行路由：问询检索/档案登记提议/档案查询/用药提醒提议/澄清/拒答；
+档案写入与用药提醒均走审批协议（动作类先审批后执行，不会自动生效）。
 """
 
 import json
@@ -26,17 +30,23 @@ from .harness import RunContext, Tool, ToolRegistry, summarize_chunks
 
 logger = logging.getLogger(__name__)
 
-INQUIRY_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"健康问询"功能。你对用户输入做出决策，并通过调用工具执行：
+UNIFIED_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"健康咨询"功能。用户可以在同一个对话里健康问询、登记/查询健康档案、设置用药提醒，你对每条用户输入做出决策，并通过调用工具执行：
 
 决策选项：
-1. 快速问答：用户问题明确（含具体症状/疾病/药品），调用 search_medical_qa 检索；检索结果足以支撑回答后停止调用工具，系统会基于检索结果生成最终回答。
-2. 澄清反问：用户问题缺少关键信息（症状部位、持续时间、诱因、伴随症状）时，调用 ask_clarification 提出一个最关键的澄清问题，调用后本轮结束。
-3. 越界拒答：用户输入与医疗健康无关（闲聊、天气、写诗、编程等），或要求诊断、开处方等超出你能力范围时，调用 reject 拒绝。
+1. 健康问询：用户咨询症状/疾病/药品知识（如"孩子发烧38度怎么办"），调用 search_medical_qa 检索；检索结果足以支撑回答后停止调用工具，系统会基于检索结果生成最终回答。
+2. 档案登记：用户主动陈述健康信息（疾病史、用药、过敏史、手术史、生活习惯等）时，调用 propose_record_write 提出写入申请。写入需经用户确认，不会自动落库。
+3. 档案查询：用户询问档案中已有的内容（如"我吃的什么药""我有什么过敏史"）时，调用 query_record 按关键词查询；查询结果足以回答用户后，停止调用工具。
+4. 用药提醒：用户表达服药提醒诉求（如"总是忘记吃药""提醒我按时吃降压药"）时，调用 propose_medication_reminder 提出提醒设置申请，设置需经用户确认。用户仅陈述"正在吃什么药"而没有提醒诉求时，走档案登记（propose_record_write），不要提议用药提醒。
+5. 澄清反问：用户问题缺少关键信息（症状部位、持续时间、诱因、伴随症状）时，调用 ask_clarification 提出一个最关键的澄清问题，调用后本轮结束。
+6. 越界拒答：用户输入与医疗健康无关（闲聊、天气、写诗、编程等），或要求诊断、开处方等超出能力范围时，调用 reject 拒绝。
 
-你有三个工具：
+你有六个工具：
 1. search_medical_qa：检索医疗问答知识库。凡需要给出医疗回答，必须先检索，严禁凭自身知识直接回答医学问题。
-2. ask_clarification：向用户提出一个最关键的澄清问题。一次只问一个信息点（一句话、一个问号），即使缺失多个信息也只问你当前最需要的那一个；禁止在同一个反问中罗列多个问题、多个信息点或选项清单。语气友好。调用后本轮立即结束。
-3. reject：拒绝回答。reason 为简短原因（不超过 30 字）。
+2. query_record：按关键词查询用户健康档案。keyword 为检索词（如"用药""过敏史"），返回档案中匹配的记录。
+3. propose_record_write：提出档案写入申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 疾病史/用药/过敏史/手术史/家族史/生活习惯/其他；value 必须逐字来自用户原话。调用后本轮立即结束。
+4. propose_medication_reminder：提出用药提醒设置申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}；item 只能是 药品/用法/备注；value 必须来自用户原话，不要编造剂量或频次。调用后本轮立即结束。
+5. ask_clarification：向用户提出一个最关键的澄清问题。一次只问一个信息点（一句话、一个问号），即使缺失多个信息也只问你当前最需要的那一个；禁止在同一个反问中罗列多个问题、多个信息点或选项清单。语气友好。调用后本轮立即结束。
+6. reject：拒绝回答。reason 为简短原因（不超过 30 字）。
 
 决策规则：
 - 结合对话历史理解当前问题；传给 search_medical_qa 的 query 必须自包含、使用规范医学词汇。
@@ -45,6 +55,8 @@ INQUIRY_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"健�
 - 若用户对上一轮澄清追问的回复仍然模糊、未提供新的有效信息（如"说不好""反正就是不舒服""都有点吧"），不得替用户假定任何具体症状或疾病来检索作答；应再次调用 ask_clarification 追问最关键的一个信息点（仍然一次只问一个问题）。
 - 检索结果返回后，若足以支撑回答，就不要再调用任何工具；仅当结果明显不相关时才换关键词再检索一次。
 - 检索无结果时，可换关键词重试一次，或转向 ask_clarification，不要直接放弃。
+- 档案抽取规则（必须严格遵守）：条目内容必须逐字来自用户原话，严禁推断、补充或改写用户没有说过的信息；疾病名、药名、数值必须与用户原话一致。一条陈述可拆成多条条目；与健康无关的内容不得抽取为条目；用户明确否认的病史（如"我没有高血压"）也按原话记录；用户同一条消息里陈述了多条健康信息时，一次性全部提出，不要分多次提议；查询结果已显示的内容，不要再提议重复写入。
+- 用药提醒抽取规则：药品名与用法（剂量/频次/时间）必须来自用户原话，用户没说清时用"备注"承载原话描述，严禁编造；仅对有提醒诉求的输入提议提醒。
 - 你最多有 {max_iterations} 轮决策机会，请节约使用。"""
 
 
@@ -59,24 +71,50 @@ class FeatureSpec:
     fallback: Callable = None  # 循环自然终结（无终结工具触发）时按 RunContext 定动作；默认 有检索证据→answer，否则 clarify
 
 
-def _inquiry_fallback(ctx) -> str:
-    return "answer" if ctx.chunks else "clarify"
+def _unified_fallback(ctx) -> str:
+    if ctx.chunks:
+        return "answer"
+    if ctx.record_entries:
+        return "record_answer"
+    return "clarify"
 
 
-INQUIRY_SPEC = FeatureSpec(
-    name="inquiry",
-    system_prompt=INQUIRY_SYSTEM_PROMPT,
-    tools=["search_medical_qa", "ask_clarification", "reject"],
-    max_iterations=2,
-    fallback=_inquiry_fallback,
+UNIFIED_SPEC = FeatureSpec(
+    name="unified",
+    system_prompt=UNIFIED_SYSTEM_PROMPT,
+    tools=["search_medical_qa", "query_record", "propose_record_write",
+           "propose_medication_reminder", "ask_clarification", "reject"],
+    max_iterations=3,
+    fallback=_unified_fallback,
 )
 
-FEATURE_SPECS = {"inquiry": INQUIRY_SPEC}
+# 历史 feature 值（旧前端 inquiry/record）未注册时一律回退统一模板，向后兼容
+FEATURE_SPECS = {"unified": UNIFIED_SPEC}
+
+RECORD_ITEM_CATEGORIES = ["疾病史", "用药", "过敏史", "手术史", "家族史", "生活习惯", "其他"]
+MEDICATION_ITEM_CATEGORIES = ["药品", "用法", "备注"]
+
+RECORD_PROPOSAL_TEXT = "请确认是否将以下内容写入您的健康档案："
+MEDICATION_PROPOSAL_TEXT = "检测到您可能需要用药提醒，请确认是否设置以下用药提醒："
+RECORD_GUIDE_ANSWER = (
+    "您的档案中暂时没有找到相关内容。您可以直接告诉我健康信息（如病史、用药、过敏史），"
+    "我会帮您整理记录并请您确认。"
+)
+
+
+def format_record_answer(entries: list) -> str:
+    """档案查询回答（确定性拼装，零 LLM 调用）：只陈述档案已有条目，不做任何医学推断。"""
+    lines = ["根据您的健康档案："]
+    for e in entries:
+        lines.append(f"· {e.get('item', '')}：{e.get('value', '')}")
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------ #
-def register_inquiry_tools(registry: ToolRegistry, retrieval, default_top_k: int = 5):
-    """注册通用问答工具：检索（非终结）/ 澄清（终结）/ 拒答（终结）。"""
+def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int = 5):
+    """注册统一决策空间的全部工具：
+    检索/澄清/拒答（原问询）、档案查询/写入提议（原档案）、用药提醒提议（Batch D 新增）。
+    动作类工具（档案写入/用药提醒）均为终结型：产出审批申请后立即终结，由前端审批卡确认。"""
 
     def build_search(ctx: RunContext):
         def search_medical_qa(query: str, top_k: int = 5) -> str:
@@ -110,98 +148,7 @@ def register_inquiry_tools(registry: ToolRegistry, retrieval, default_top_k: int
             return "已拒绝回答，本轮结束。"
         return reject
 
-    registry.register(Tool(
-        name="search_medical_qa",
-        description="检索医疗问答知识库，返回最相关的患者提问与医生回答摘要。"
-                    "query 应为自包含的规范医学检索短语（如\"阵发性腹痛 原因\"）；top_k 为返回条数，默认5。",
-        terminal=False,
-        build=build_search,
-    ))
-    registry.register(Tool(
-        name="ask_clarification",
-        description="当用户问题缺少关键信息、无法有效检索时，向用户提出一个澄清问题。"
-                    "question 为展示给用户的追问文本；调用后本轮立即结束，等待用户补充。",
-        terminal=True,
-        action="clarify",
-        valid=lambda ctx: bool(ctx.clarification),
-        build=build_clarify,
-    ))
-    registry.register(Tool(
-        name="reject",
-        description="当用户输入与医疗健康无关，或要求诊断、开处方等超出能力范围时调用，拒绝回答。"
-                    "reason 为简短原因（不超过 30 字）。",
-        terminal=True,
-        action="reject",
-        build=build_reject,
-    ))
-
-
-# ------------------------------------------------------------------ #
-# 健康档案管理功能（Batch C）：抽取→审批→落库→查询，动作类写入走审批协议
-
-RECORD_SYSTEM_PROMPT = """你是医疗健康助手的决策核心，负责"健康档案管理"功能。用户在此功能中告知自己的健康信息，或查询档案中已记录的内容。
-
-决策选项：
-1. 记录写入：用户主动陈述健康信息（疾病史、用药、过敏史、手术史、生活习惯等）时，调用 propose_record_write 提出写入申请。写入需经用户确认，不会自动落库。
-2. 档案查询：用户询问档案中已有的内容（如"我吃的什么药""我有什么过敏史"）时，调用 query_record 按关键词查询；查询结果足以回答用户后，停止调用工具。
-3. 澄清反问：用户的陈述缺少关键信息、无法形成有效档案条目（如"我血压有点高"没说具体数值或是否确诊）时，调用 ask_clarification 提出一个最关键的澄清问题，一次只问一个信息点。
-4. 越界拒答：用户输入与健康档案无关（闲聊等），或属于医疗咨询（如"高血压怎么治""我头疼怎么办"——这类问题请用户到健康问询功能提问）时，调用 reject 拒绝。
-
-你有四个工具：
-1. propose_record_write：提出档案写入申请。entries_json 为 JSON 数组字符串，每条 {"item": 类别, "value": 内容}。
-2. query_record：按关键词查询用户档案。keyword 为检索词（如"用药""过敏史"），返回档案中匹配的记录。
-3. ask_clarification：向用户提出一个最关键的澄清问题（一句话、一个问号，不罗列选项清单）。调用后本轮立即结束。
-4. reject：拒绝回答。reason 为简短原因（不超过 30 字）。
-
-抽取与安全规则（必须严格遵守）：
-- 条目内容必须逐字来自用户原话，严禁推断、补充或改写用户没有说过的信息；疾病名、药名、数值必须与用户原话一致。
-- item 从以下类别中选一个：疾病史/用药/过敏史/手术史/家族史/生活习惯/其他。
-- 一条陈述可拆成多条条目；与健康无关的内容不得抽取为条目；用户明确否认的病史（如"我没有高血压"）也按原话记录。
-- 用户同一条消息里陈述了多条健康信息时，一次性全部提出，不要分多次提议。
-- 查询结果已显示的内容，不要再提议重复写入。
-- 查询后若结果足以回答用户问题，就停止调用工具；只依据档案记录回答，严禁凭档案外的知识做医学推断。
-- 你最多有 {max_iterations} 轮决策机会，请节约使用。"""
-
-RECORD_ITEM_CATEGORIES = ["疾病史", "用药", "过敏史", "手术史", "家族史", "生活习惯", "其他"]
-
-RECORD_REJECT_ANSWER = (
-    "这里是健康档案管理功能，我可以帮您记录病史、用药、过敏史、手术史等健康信息，"
-    "也可以查询您档案中已有的内容。医疗咨询类问题请切换到左侧「健康问询」功能提问。"
-)
-RECORD_GUIDE_ANSWER = (
-    "您的档案中暂时没有找到相关内容。您可以直接告诉我健康信息（如病史、用药、过敏史），"
-    "我会帮您整理记录并请您确认。"
-)
-RECORD_PROPOSAL_TEXT = "请确认是否将以下内容写入您的健康档案："
-
-
-def format_record_answer(entries: list) -> str:
-    """档案查询回答（确定性拼装，零 LLM 调用）：只陈述档案已有条目，不做任何医学推断。"""
-    lines = ["根据您的健康档案："]
-    for e in entries:
-        lines.append(f"· {e.get('item', '')}：{e.get('value', '')}")
-    return "\n".join(lines)
-
-
-def _record_fallback(ctx) -> str:
-    return "record_answer" if ctx.record_entries else "record_guide"
-
-
-RECORD_SPEC = FeatureSpec(
-    name="record",
-    system_prompt=RECORD_SYSTEM_PROMPT,
-    tools=["query_record", "propose_record_write", "ask_clarification", "reject"],
-    max_iterations=2,
-    fallback=_record_fallback,
-)
-
-FEATURE_SPECS["record"] = RECORD_SPEC
-
-
-def register_record_tools(registry: ToolRegistry):
-    """注册健康档案工具：查询（非终结）/ 写入提议（终结，产出审批待用户确认）。"""
-
-    def build_query(ctx: RunContext):
+    def build_query_record(ctx: RunContext):
         def query_record(keyword: str) -> str:
             kw = (keyword or "").strip()
             if not kw:
@@ -219,7 +166,7 @@ def register_record_tools(registry: ToolRegistry):
             return "档案匹配记录：\n" + "\n".join(lines)
         return query_record
 
-    def build_propose(ctx: RunContext):
+    def build_propose_record(ctx: RunContext):
         def propose_record_write(entries_json: str) -> str:
             try:
                 entries = json.loads(entries_json or "[]")
@@ -248,12 +195,65 @@ def register_record_tools(registry: ToolRegistry):
             return "档案写入申请已创建，等待用户确认。"
         return propose_record_write
 
+    def build_propose_medication(ctx: RunContext):
+        def propose_medication_reminder(entries_json: str) -> str:
+            try:
+                entries = json.loads(entries_json or "[]")
+            except json.JSONDecodeError:
+                return "错误：entries_json 不是合法 JSON，请重新输出 JSON 数组字符串。"
+            if not isinstance(entries, list) or not entries:
+                return "错误：entries 必须是非空 JSON 数组，格式 [{\"item\":\"药品\",\"value\":\"氨氯地平\"}]。"
+            norm = []
+            for e in entries:
+                if not isinstance(e, dict):
+                    return "错误：entries 中每项必须是 {\"item\":…,\"value\":…} 对象，请重新输出。"
+                item = str(e.get("item", "")).strip()
+                value = str(e.get("value", "")).strip()
+                if not item or not value:
+                    return "错误：item 和 value 均不能为空，请重新输出。"
+                if item not in MEDICATION_ITEM_CATEGORIES:
+                    return (f"错误：item 必须是 {MEDICATION_ITEM_CATEGORIES} 之一"
+                            f"（收到\"{item}\"），请重新输出。")
+                norm.append({"item": item, "value": value})
+            provider = (ctx.record_provider or {})
+            create_fn = provider.get("create_medication_approval")
+            if not create_fn:
+                return "错误：当前环境未提供用药提醒审批能力。"
+            summary = "、".join(e["value"] for e in norm)
+            ctx.proposal = create_fn(norm, summary)
+            return "用药提醒设置申请已创建，等待用户确认。"
+        return propose_medication_reminder
+
+    registry.register(Tool(
+        name="search_medical_qa",
+        description="检索医疗问答知识库，返回最相关的患者提问与医生回答摘要。"
+                    "query 应为自包含的规范医学检索短语（如\"阵发性腹痛 原因\"）；top_k 为返回条数，默认5。",
+        terminal=False,
+        build=build_search,
+    ))
+    registry.register(Tool(
+        name="ask_clarification",
+        description="当用户问题缺少关键信息、无法有效检索时，向用户提出一个澄清问题。"
+                    "question 为展示给用户的追问文本；调用后本轮立即结束，等待用户补充。",
+        terminal=True,
+        action="clarify",
+        valid=lambda ctx: bool(ctx.clarification),
+        build=build_clarify,
+    ))
+    registry.register(Tool(
+        name="reject",
+        description="当用户输入与医疗健康无关，或要求诊断、开处方等超出能力范围时调用，拒绝回答。"
+                    "reason 为简短原因（不超过 30 字）。",
+        terminal=True,
+        action="reject",
+        build=build_reject,
+    ))
     registry.register(Tool(
         name="query_record",
         description="按关键词查询用户健康档案中的已有记录。keyword 为检索词（如\"用药\"\"过敏史\"），"
                     "返回档案中匹配的条目；查到记录后即可停止调用工具，由系统基于档案作答。",
         terminal=False,
-        build=build_query,
+        build=build_query_record,
     ))
     registry.register(Tool(
         name="propose_record_write",
@@ -264,7 +264,19 @@ def register_record_tools(registry: ToolRegistry):
         terminal=True,
         action="propose_record",
         valid=lambda ctx: bool(ctx.proposal),
-        build=build_propose,
+        build=build_propose_record,
+    ))
+    registry.register(Tool(
+        name="propose_medication_reminder",
+        description="提出用药提醒设置申请（需用户确认后才生效，不会自动记录）。"
+                    "entries_json 为 JSON 数组字符串，每条 {\"item\": 类别, \"value\": 内容}；"
+                    "item 只能是 药品/用法/备注；value 必须来自用户原话，严禁编造剂量或频次。"
+                    "仅当用户表达服药提醒诉求（如\"总是忘记吃药\"\"提醒我按时吃\"）时调用；"
+                    "用户仅陈述在吃什么药而没有提醒诉求时，改用 propose_record_write。调用后本轮立即结束。",
+        terminal=True,
+        action="propose_medication",
+        valid=lambda ctx: bool(ctx.proposal),
+        build=build_propose_medication,
     ))
 
 
@@ -372,7 +384,7 @@ class AgentLoop:
                     return
 
         # 终结判定（循环自然结束）：按功能模板的兜底规则定动作
-        # （问询：有证据→作答，无→兜底澄清；档案：查到条目→档案作答，否则引导）
+        # （统一：有检索证据→作答；查到档案条目→档案作答；否则兜底澄清）
         action = (spec.fallback(ctx) if spec.fallback
                   else ("answer" if ctx.chunks else "clarify"))
         emit("terminate", action=action,

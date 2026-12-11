@@ -26,19 +26,15 @@ import {
 let localSeq = 0;
 const tmpId = () => `local-${++localSeq}`;
 
-// 功能入口（前端选择功能，后端按功能模板决策）：Batch A 问询、Batch C 档案已上线
+// 功能入口（Batch D 合一）：单一健康咨询入口，模型按消息自行路由（问询/档案/用药提醒）
 const FEATURES = {
-  inquiry: { title: "健康问询", hint: "建议描述：症状、部位、持续时间、伴随症状" },
-  record: { title: "健康档案管理", hint: "告诉我病史、用药、过敏史等信息，或询问档案中已有的内容" },
-  medication: { title: "用药提醒", hint: "" },
+  unified: { title: "健康咨询", hint: "可以问健康问题、告知病史用药等健康信息（可登记入档案），或设置用药提醒" },
 };
 
 export default function MedicalAssistant() {
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [view, setView] = useState("chat");
-  // 功能入口（前端四个功能选项）：inquiry 健康问询，其余功能上线后接入
-  const [feature, setFeature] = useState("inquiry");
   const [pending, setPending] = useState(false);
   // 阶段二：Agent 工具轨迹的 transient 状态提示（仅流式期间展示，不落库）
   const [toolStatus, setToolStatus] = useState("");
@@ -182,17 +178,6 @@ export default function MedicalAssistant() {
     setSideOpen(false);
   }, []);
 
-  // 功能入口选择：问询/档案已上线，用药提醒提示即将上线
-  const selectFeature = useCallback((f) => {
-    if (f === "inquiry" || f === "record") {
-      setFeature(f);
-      setView("chat");
-      setSideOpen(false);
-    } else {
-      showToast(`「${FEATURES[f]?.title || "该功能"}」即将上线，敬请期待`);
-    }
-  }, [showToast]);
-
   const deleteConversation = useCallback(async (id) => {
     const idx = conversations.findIndex((c) => c.id === id);
     if (idx < 0) return;
@@ -320,15 +305,16 @@ export default function MedicalAssistant() {
 
     askBackendStream(text, {
       conversationId: convId,
-      feature,
+      feature: "unified",
       // 工具事件 → 状态行文案（transient，meta 到达即清除，不写入消息/数据库）
       onTool: (ev) => setToolStatus(
         ev.name === "search_medical_qa" ? "正在检索知识库…"
           : ev.name === "query_record" ? "正在查询健康档案…"
             : ev.name === "propose_record_write" ? "正在整理档案条目…"
-              : ev.name === "ask_clarification" ? "正在整理澄清问题…"
-                : ev.name === "reject" ? "正在判断问题范围…"
-                  : "正在分析问题…"
+              : ev.name === "propose_medication_reminder" ? "正在整理用药提醒…"
+                : ev.name === "ask_clarification" ? "正在整理澄清问题…"
+                  : ev.name === "reject" ? "正在判断问题范围…"
+                    : "正在分析问题…"
       ),
       onMeta: (meta) => { metaSeen = true; setPending(false); setToolStatus(""); insertBot(meta); },
       onDelta: (_d, full) => patchMsg(convId, botId, (m) => ({ ...m, text: full })),
@@ -349,7 +335,7 @@ export default function MedicalAssistant() {
         failBot(err);
       })
       .finally(() => { setPending(false); setToolStatus(""); });
-  }, [activeId, pending, conversations, showToast, swapMsgId, patchMsg, feature]);
+  }, [activeId, pending, conversations, showToast, swapMsgId, patchMsg]);
 
   const markRevealed = useCallback((msgId) => {
     setConversations((prev) => prev.map((c) => ({
@@ -358,16 +344,23 @@ export default function MedicalAssistant() {
     })));
   }, []);
 
-  // 档案写入审批决策：approve 后端同事务落档案；409（重复决策/过期）时卡片标记失效
+  // 动作类审批决策：approve 后端同事务落库（档案 records / 用药提醒 medication_reminders）；
+  // 409（重复决策/过期）时卡片标记失效
   const decideApproval = useCallback(async (msgId, approvalId, decision) => {
     try {
       const res = await apiDecideApproval(approvalId, decision);
       const items = res.records || [];
+      const isMedication = res.approval && res.approval.action_type === "medication_reminder";
+      const listText = items.map((r) => `${r.item}「${r.value}」`).join("、");
       const text = decision === "approve"
-        ? `已写入档案 ${items.length} 条：${items.map((r) => `${r.item}「${r.value}」`).join("、")}`
-        : "已取消本次写入，档案未变更。";
+        ? (isMedication
+          ? `已设置用药提醒 ${items.length} 条：${listText}`
+          : `已写入档案 ${items.length} 条：${listText}`)
+        : (isMedication ? "已取消本次提醒设置，未记录。" : "已取消本次写入，档案未变更。");
       patchMsg(activeId, msgId, (m) => ({ ...m, approval: res.approval, decisionText: text }));
-      showToast(decision === "approve" ? "已写入健康档案" : "已拒绝写入");
+      showToast(decision === "approve"
+        ? (isMedication ? "已设置用药提醒" : "已写入健康档案")
+        : (isMedication ? "已取消提醒设置" : "已拒绝写入"));
     } catch (err) {
       if (err && err.status === 409) {
         patchMsg(activeId, msgId, (m) => ({
@@ -445,12 +438,10 @@ export default function MedicalAssistant() {
       <div className={"side-scrim" + (sideOpen ? " show" : "")} onClick={() => setSideOpen(false)} />
       <Sidebar
         view={view}
-        feature={feature}
         conversations={conversations}
         activeId={activeId}
         open={sideOpen}
         onNav={(v) => { setView(v); setSideOpen(false); }}
-        onFeature={selectFeature}
         onNew={newConversation}
         onSelect={selectConversation}
         onDelete={deleteConversation}
@@ -461,7 +452,7 @@ export default function MedicalAssistant() {
         <header className="hr-topbar">
           <button className="icon-btn menu-btn" onClick={() => setSideOpen(true)} aria-label="打开侧栏"><Icon.menu /></button>
           <div className="min-w-0 flex-1 leading-[1.3]">
-            <h2 className="text-[16.5px] font-bold">{view === "chat" ? FEATURES[feature].title : "知识库概览"}</h2>
+            <h2 className="text-[16.5px] font-bold">{view === "chat" ? FEATURES.unified.title : "知识库概览"}</h2>
             <span className="block truncate text-xs text-fg-muted max-[640px]:hidden">{view === "chat" ? (active ? active.title : "") : "华佗开源医疗问答库 · 统计与样例"}</span>
           </div>
           <div className="flex flex-none items-center gap-2.5">
@@ -483,7 +474,7 @@ export default function MedicalAssistant() {
             pending={pending}
             toolStatus={toolStatus}
             stats={stats}
-            hint={FEATURES[feature].hint}
+            hint={FEATURES.unified.hint}
             onSend={send}
             onCopy={copyMessage}
             onFeedback={feedback}

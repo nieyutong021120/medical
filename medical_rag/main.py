@@ -3,7 +3,7 @@
 
 流程：功能决策循环(LLM 决策 -> Harness 执行 -> 观察反馈 -> 继续/终结)
         -> [作答] 置信度闸门 -> 生成 -> [追问] 直接回复 -> [拒答] 拒答话术
-      决策空间按功能划分（问询：快速问答/澄清反问/越界拒答），功能由前端入口选择。
+      统一决策空间（Batch D）：问询/档案/用药提醒单入口合一，模型按消息自行路由。
 导诊科室与相关疾病为检索副产品：top-k 的 label 按 rrf_score 加权投票、
 related_diseases 聚合去重，零额外模型调用。
 """
@@ -27,8 +27,8 @@ from kb_modules import (
 )
 from kb_modules.harness import ToolRegistry
 from kb_modules.agent_loop import (
-    AgentLoop, FEATURE_SPECS, register_inquiry_tools, register_record_tools,
-    RECORD_GUIDE_ANSWER, RECORD_PROPOSAL_TEXT, RECORD_REJECT_ANSWER, format_record_answer,
+    AgentLoop, FEATURE_SPECS, register_unified_tools,
+    MEDICATION_PROPOSAL_TEXT, RECORD_GUIDE_ANSWER, RECORD_PROPOSAL_TEXT, format_record_answer,
 )
 
 load_dotenv()
@@ -122,12 +122,11 @@ class MedicalSystem:
 
         self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
 
-        # 循环与工具（Batch A）：Harness 工具注册表 + 决策-执行-反馈循环引擎，
-        # 按功能模板驱动（问询 = 快速问答/澄清反问/越界拒答；档案 = 写入提议/查询/澄清/拒答），
-        # 功能由前端入口选择；档案工具回调（查询/建审批）由后端 per-request 注入
+        # 循环与工具（Batch A / Batch D）：Harness 工具注册表 + 决策-执行-反馈循环引擎。
+        # 统一决策空间（问询/档案/用药提醒单入口合一），模型按消息自行路由；
+        # 档案与用药提醒工具回调（查询/建审批）由后端 per-request 注入
         self.harness = ToolRegistry()
-        register_inquiry_tools(self.harness, self.retrieval, default_top_k=self.config.top_k)
-        register_record_tools(self.harness)
+        register_unified_tools(self.harness, self.retrieval, default_top_k=self.config.top_k)
         self.loop = AgentLoop(
             self.harness,
             model_name=self.config.llm_model,
@@ -189,14 +188,15 @@ class MedicalSystem:
           途中 yield {"_event":"tool",…}（工具轨迹，供 SSE 透传；sink 已落库）
           末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason,
                       proposal, record_entries}
-        feature：功能名（对应前端入口与 threads.type），未注册回退 inquiry。
+        feature：功能名（前端固定传 unified；旧值 inquiry/record 回退统一模板，兼容旧前端）。
         终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术 |
-          propose_record→record_proposal（档案写入申请）| record_answer/record_guide→档案作答/引导。
+          propose_record→record_proposal（档案写入申请）| propose_medication→medication_proposal（用药提醒申请）|
+          record_answer/record_guide→档案作答/引导。
         调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3。
         sink：事件回调（decision/tool_call/terminate 落线程事件流）。
-        record_provider：档案工具 per-request 回调（查询/建审批），仅 record 功能使用。
+        record_provider：档案/用药提醒工具 per-request 回调（查询/建审批），由后端注入。
         """
-        spec = FEATURE_SPECS.get(feature) or FEATURE_SPECS["inquiry"]
+        spec = FEATURE_SPECS.get(feature) or FEATURE_SPECS["unified"]
         result = None
         for ev in self.loop.run(spec, question, history,
                                 prior_clarification=prior_clarification, sink=sink,
@@ -229,6 +229,12 @@ class MedicalSystem:
                    "rewritten": question, "clarification": "", "reject_reason": "",
                    "proposal": result.get("proposal") or {}}
             return
+        if action == "propose_medication":
+            # 用药提醒设置申请（复用审批协议，action_type=medication_reminder），前端渲染确认卡片
+            yield {"_event": "prep", "route": "medication_proposal", "chunks": [],
+                   "rewritten": question, "clarification": "", "reject_reason": "",
+                   "proposal": result.get("proposal") or {}}
+            return
         if action == "record_answer":
             yield {"_event": "prep", "route": "record_answer", "chunks": [],
                    "rewritten": question, "clarification": "", "reject_reason": "",
@@ -249,8 +255,8 @@ class MedicalSystem:
                          record_provider=None) -> dict:
         """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query, approval}
         event_sink：事件回调（后端写线程事件流）；prior_clarification：上一轮追问内容；
-        feature：功能名（前端入口选择，对应功能模板与 threads.type）；
-        record_provider：档案功能 per-request 工具回调。"""
+        feature：功能名（前端固定传 unified，对应功能模板与 threads.type）；
+        record_provider：档案/用药提醒工具 per-request 回调。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
             raise ValueError("请先构建知识库")
 
@@ -264,8 +270,7 @@ class MedicalSystem:
         route, chunks, rewritten = prep["route"], prep["chunks"], prep["rewritten"]
         self._emit(event_sink, "meta", route=route, rewritten_query=rewritten)
         if route == 'out_of_scope':
-            answer = (RECORD_REJECT_ANSWER if feature == "record"
-                      else _reject_answer(prep["reject_reason"]))
+            answer = _reject_answer(prep["reject_reason"])
             return {"route": route, "answer": answer, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
         if route == 'clarify':
@@ -277,6 +282,13 @@ class MedicalSystem:
             self._emit(event_sink, "proposal", text=RECORD_PROPOSAL_TEXT,
                        approval_id=prep["proposal"].get("id"))
             return {"route": route, "answer": RECORD_PROPOSAL_TEXT, "sources": [],
+                    "department": "", "related_diseases": [], "rewritten_query": question,
+                    "approval": prep["proposal"]}
+        if route == 'medication_proposal':
+            # 用药提醒设置申请：审批复用同一协议，前端按 action_type 渲染提醒确认卡片
+            self._emit(event_sink, "proposal", text=MEDICATION_PROPOSAL_TEXT,
+                       approval_id=prep["proposal"].get("id"))
+            return {"route": route, "answer": MEDICATION_PROPOSAL_TEXT, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question,
                     "approval": prep["proposal"]}
         if route == 'record_answer':
@@ -315,8 +327,8 @@ class MedicalSystem:
     def ask_stream(self, question: str, history=None, prior_clarification=None,
                    feature: str = "inquiry", event_sink=None, record_provider=None):
         """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)
-        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名；
-        record_provider：档案功能 per-request 工具回调（审批信息随 meta.approval 返回）。
+        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名（固定 unified）；
+        record_provider：档案/用药提醒工具 per-request 回调（审批信息随 meta.approval 返回）。
         事件写库：tool 事件由后端从 yield 的片段记录；event_sink 只落 decision/terminate 类
         事件（后端过滤 tool_call 避免双写）。"""
         if not all([self.retrieval, self.generation, self.dialogue]):
@@ -335,8 +347,7 @@ class MedicalSystem:
         if route == 'out_of_scope':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question}
-            yield (RECORD_REJECT_ANSWER if feature == "record"
-                   else _reject_answer(prep["reject_reason"]))
+            yield _reject_answer(prep["reject_reason"])
             return
         if route == 'clarify':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
@@ -347,6 +358,11 @@ class MedicalSystem:
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": question, "approval": prep["proposal"]}
             yield RECORD_PROPOSAL_TEXT
+            return
+        if route == 'medication_proposal':
+            yield {"route": route, "sources": [], "department": "", "related_diseases": [],
+                   "rewritten_query": question, "approval": prep["proposal"]}
+            yield MEDICATION_PROPOSAL_TEXT
             return
         if route == 'record_answer':
             yield {"route": route, "sources": [], "department": "", "related_diseases": [],

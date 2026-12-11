@@ -14,16 +14,17 @@ function fmtTime(ts) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
-// 档案写入审批卡片（Batch C）：pending 显示同意/拒绝按钮；已决策显示结果文案
+// 动作类审批卡片（Batch C 档案写入 / Batch D 用药提醒）：pending 显示确认/取消按钮；已决策显示结果文案
 function ApprovalCard({ approval, decisionText, onDecide }) {
   const status = approval.status || "pending";
   const pending = status === "pending";
+  const isMedication = approval.action_type === "medication_reminder";
   const statusText = pending ? ""
     : status === "approved" ? " · 已同意"
       : status === "rejected" ? " · 已拒绝" : " · 已失效";
   return (
     <div className={"approval-card" + (pending ? "" : " settled")}>
-      <div className="approval-head"><Icon.shield /> 档案写入申请{statusText}</div>
+      <div className="approval-head"><Icon.shield /> {isMedication ? "用药提醒申请" : "档案写入申请"}{statusText}</div>
       <ul className="approval-items">
         {(approval.items || []).map((e, i) => (
           <li key={i}>
@@ -34,8 +35,12 @@ function ApprovalCard({ approval, decisionText, onDecide }) {
       </ul>
       {pending ? (
         <div className="approval-actions">
-          <button className="approval-btn ok" onClick={() => onDecide("approve")}><Icon.check /> 同意写入</button>
-          <button className="approval-btn no" onClick={() => onDecide("reject")}>拒绝</button>
+          <button className="approval-btn ok" onClick={() => onDecide("approve")}>
+            <Icon.check /> {isMedication ? "确认设置" : "同意写入"}
+          </button>
+          <button className="approval-btn no" onClick={() => onDecide("reject")}>
+            {isMedication ? "暂不需要" : "拒绝"}
+          </button>
           <span className="approval-hint">24 小时内未处理将自动失效</span>
         </div>
       ) : (
@@ -114,7 +119,7 @@ export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onA
     );
   }
 
-  // 档案写入申请消息：固定引导文案 + 审批确认卡片（同意/拒绝；决策后显示结果）
+  // 动作类申请消息（档案写入/用药提醒）：固定引导文案 + 审批确认卡片（确认/取消；决策后显示结果）
   if (msg.kind === "approval") {
     const revealed = shown >= (msg.text || "").length && !msg.streaming;
     return (

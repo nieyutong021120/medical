@@ -15,8 +15,8 @@ function relTime(ts) {
 }
 
 export default function Sidebar({
-  view, feature, conversations, activeId, open,
-  onNav, onFeature, onNew, onSelect, onDelete, onClose,
+  view, conversations, activeId, open,
+  onNav, onNew, onSelect, onDelete, onClose,
 }) {
   const listRef = useRef(null);
 
@@ -51,23 +51,13 @@ export default function Sidebar({
         <Icon.plus /> 新建对话
       </button>
 
-      {/* 四个功能入口（前端选择功能，后端按功能模板决策）：问询/档案可用，用药即将上线 */}
+      {/* 功能入口合一（Batch D）：只保留健康咨询单入口，模型按消息自行路由（问询/档案/用药提醒）；知识库概览为浏览页 */}
       <nav className="flex flex-col gap-1">
         <button
-          className={"side-nav-item" + (view === "chat" && feature === "inquiry" ? " active" : "")}
-          onClick={() => onFeature("inquiry")}
+          className={"side-nav-item" + (view === "chat" ? " active" : "")}
+          onClick={() => onNav("chat")}
         >
-          <Icon.chat /> 健康问询
-        </button>
-        <button
-          className={"side-nav-item" + (view === "chat" && feature === "record" ? " active" : "")}
-          onClick={() => onFeature("record")}
-        >
-          <Icon.heart /> 健康档案管理
-        </button>
-        <button className="side-nav-item" onClick={() => onFeature("medication")}>
-          <Icon.pill /> 用药提醒
-          <span className="soon-badge">即将上线</span>
+          <Icon.chat /> 健康咨询
         </button>
         <button className={"side-nav-item" + (view === "knowledge" ? " active" : "")} onClick={() => onNav("knowledge")}>
           <Icon.book /> 知识库概览

@@ -108,6 +108,17 @@ CREATE TABLE IF NOT EXISTS records (
     created_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_records_user ON records(user_id, item);
+-- 用药提醒记录（Batch D，与 records 同构；仅"记录提醒"，定时调度为后续批次）
+CREATE TABLE IF NOT EXISTS medication_reminders (
+    id               TEXT PRIMARY KEY,
+    user_id          TEXT NOT NULL,
+    item             TEXT NOT NULL,
+    value            TEXT NOT NULL,
+    source_thread_id TEXT,
+    source_turn      INTEGER,
+    created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_med_reminders_user ON medication_reminders(user_id, item);
 """
 
 
@@ -488,9 +499,13 @@ def list_pending_approvals(user_id: str) -> list:
         return [_approval_to_dict(r) for r in rows]
 
 
+# 审批 action_type → approve 同事务写入的目标表（表名仅取自该白名单映射，非用户输入）
+_ACTION_TABLES = {"record_write": "records", "medication_reminder": "medication_reminders"}
+
+
 def decide_approval(user_id: str, approval_id: str, decision: str):
-    """审批决策（事务）：approve 同事务写入档案条目（同用户同 item+value 去重）。
-    返回 (状态, 审批, 本次新写入的 records)。状态: ok / conflict（已处理）/ expired / not_found。"""
+    """审批决策（事务）：approve 按 action_type 同事务写入目标表（同用户同 item+value 去重）。
+    返回 (状态, 审批, 本次新写入的条目)。状态: ok / conflict（已处理）/ expired / not_found。"""
     with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM approvals WHERE id = ? AND user_id = ?", (approval_id, user_id)
@@ -514,18 +529,19 @@ def decide_approval(user_id: str, approval_id: str, decision: str):
             (new_status, now, approval_id),
         )
         records = []
-        if decision == "approve":
+        table = _ACTION_TABLES.get(row["action_type"])
+        if decision == "approve" and table:
             items = json.loads(row["payload_json"] or "{}").get("items", [])
             for e in items:
                 dup = conn.execute(
-                    "SELECT 1 FROM records WHERE user_id = ? AND item = ? AND value = ?",
+                    f"SELECT 1 FROM {table} WHERE user_id = ? AND item = ? AND value = ?",
                     (user_id, e["item"], e["value"]),
                 ).fetchone()
                 if dup:
                     continue
                 rid = str(uuid.uuid4())
                 conn.execute(
-                    "INSERT INTO records (id, user_id, item, value, source_thread_id, "
+                    f"INSERT INTO {table} (id, user_id, item, value, source_thread_id, "
                     "source_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (rid, user_id, e["item"], e["value"], row["thread_id"], row["turn"], now),
                 )
@@ -541,6 +557,21 @@ def decide_approval(user_id: str, approval_id: str, decision: str):
 def query_records(user_id: str, keyword: str = None, limit: int = 20) -> list:
     """按关键词模糊查询用户档案条目（item/value 任一命中；keyword 为空返回全部）。"""
     sql = "SELECT id, item, value, source_thread_id, source_turn, created_at FROM records WHERE user_id = ?"
+    args = [user_id]
+    if keyword:
+        sql += " AND (item LIKE ? OR value LIKE ?)"
+        args += [f"%{keyword}%", f"%{keyword}%"]
+    sql += " ORDER BY created_at, rowid LIMIT ?"
+    args.append(limit)
+    with _connect() as conn:
+        rows = conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+
+def query_medication_reminders(user_id: str, keyword: str = None, limit: int = 20) -> list:
+    """按关键词模糊查询用户用药提醒（item/value 任一命中；keyword 为空返回全部）。"""
+    sql = ("SELECT id, item, value, source_thread_id, source_turn, created_at "
+           "FROM medication_reminders WHERE user_id = ?")
     args = [user_id]
     if keyword:
         sql += " AND (item LIKE ? OR value LIKE ?)"

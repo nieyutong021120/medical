@@ -40,9 +40,8 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     prior = thread_service.prior_clarification(thread)
     run_id = thread_service.uid()
     turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
-    # 档案功能：per-request 档案工具回调（查询/建审批），由工具层注入决策循环
-    provider = (record_service.make_provider(_user["id"], thread_id, run_id, turn)
-                if body.feature == "record" else None)
+    # 统一决策空间：档案/用药提醒工具回调 per-request 构造（查询/建审批），由工具层注入决策循环
+    provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
 
     def sink(ev):
         thread_service.record_event(thread_id, run_id, turn,
@@ -63,8 +62,8 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     if result["route"] == "clarify":
         thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
                                    snapshot={"clarification": result["answer"]})
-    elif result["route"] == "record_proposal":
-        # 档案写入申请已生成：线程挂起等待审批（approval_decided 后由审批接口迁回 completed）
+    elif result["route"] in ("record_proposal", "medication_proposal"):
+        # 档案写入/用药提醒申请已生成：线程挂起等待审批（approval_decided 后由审批接口迁回 completed）
         thread_service.finish_turn(_user["id"], thread_id, "awaiting_approval",
                                    snapshot={"approval_id": result["approval"]["id"]})
     else:
@@ -102,8 +101,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
         route = None
         approval = None
         answer_parts = []
-        provider = (record_service.make_provider(_user["id"], thread_id, run_id, turn)
-                    if body.feature == "record" else None)
+        provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
 
         def sink(ev):
             # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写
@@ -141,8 +139,8 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
                 thread_service.record_event(thread_id, run_id, turn, "clarify", text=answer)
                 thread_service.finish_turn(_user["id"], thread_id, "waiting_input",
                                            snapshot={"clarification": answer})
-            elif route == "record_proposal" and approval:
-                # 档案写入申请：挂起等待审批，决策后由审批接口迁回 completed
+            elif route in ("record_proposal", "medication_proposal") and approval:
+                # 档案写入/用药提醒申请：挂起等待审批，决策后由审批接口迁回 completed
                 thread_service.finish_turn(_user["id"], thread_id, "awaiting_approval",
                                            snapshot={"approval_id": approval["id"]})
             else:

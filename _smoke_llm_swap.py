@@ -25,7 +25,7 @@ from config import DEFAULT_CONFIG
 from kb_modules.dialogue import DialogueModule
 from kb_modules.generation import GenerationModule
 from kb_modules.harness import ToolRegistry
-from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_inquiry_tools
+from kb_modules.agent_loop import AgentLoop, FEATURE_SPECS, register_unified_tools
 from langchain_core.documents import Document
 
 print(f"[2/5] 意图路由 (model={DEFAULT_CONFIG.llm_model}, temperature={DEFAULT_CONFIG.temperature})", flush=True)
@@ -87,11 +87,11 @@ class StubRetrieval:
         return hits
 
 registry = ToolRegistry()
-register_inquiry_tools(registry, StubRetrieval(), default_top_k=5)
+register_unified_tools(registry, StubRetrieval(), default_top_k=5)
 loop = AgentLoop(registry, model_name=DEFAULT_CONFIG.llm_model,
                  temperature=DEFAULT_CONFIG.temperature)
 for q in ["我最近头晕该怎么办？", "肚子疼还恶心头晕是怎么回事？", "今天天气怎么样？"]:
-    events = list(loop.run(FEATURE_SPECS["inquiry"], q))
+    events = list(loop.run(FEATURE_SPECS["unified"], q))
     tools = [e for e in events if e.get("_event") == "tool"]
     res = [e for e in events if e.get("_event") == "loop_result"][-1]
     print(f"  '{q}' -> tools={[t['name'] for t in tools]} action={res['action']}", flush=True)

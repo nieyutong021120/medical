@@ -1,8 +1,9 @@
-"""审批协议 + 健康档案服务层确定性测试（Batch C，无需 LLM/检索，工作区 python 可跑）。
+"""审批协议 + 健康档案/用药提醒服务层确定性测试（Batch C/D，无需 LLM/检索，工作区 python 可跑）。
 
 覆盖：审批创建/同意落库（同事务）/拒绝不落库/重复决策幂等(conflict)/过期(expired)/
 跨用户隔离(not_found)/惰性过期列表/档案查询过滤/同 item+value 去重/
-provider 事件流（approval_requested/approval_decided）与线程状态迁移（awaiting_approval→completed）。
+provider 事件流（approval_requested/approval_decided）与线程状态迁移（awaiting_approval→completed）/
+用药提醒审批（Batch D：action_type 分发落 medication_reminders、类别校验、与档案表隔离）。
 
 运行（工作区 shell 即可，仅标准库）：
   /d/anaconda/python.exe -X utf8 backend/tests/test_approval_service.py
@@ -180,12 +181,65 @@ def test_provider_validation():
     check("校验失败不产生审批", db.list_pending_approvals(u["id"]) == [])
 
 
+def test_medication_reminder_flow():
+    print("[6] 用药提醒审批：action_type 分发落表 + 类别校验 + 与档案隔离")
+    fresh_db()
+    u = new_user("erin")
+    thread = db.create_thread(u["id"], type_="unified")
+    provider = record_service.make_provider(u["id"], thread["id"], "run-1", 1)
+
+    entries = [{"item": "药品", "value": "氨氯地平"}, {"item": "用法", "value": "一天一次，早上"}]
+    appr = provider["create_medication_approval"](entries, "氨氯地平、一天一次，早上")
+    check("提醒审批 action_type", appr["action_type"] == "medication_reminder")
+    check("提醒审批创建即 pending", appr["status"] == "pending")
+    check("审批 items 还原", appr["items"][0] == {"item": "药品", "value": "氨氯地平"})
+
+    status, decided, recs = record_service.decide(u["id"], appr["id"], "approve")
+    check("approve 返回 ok", status == "ok")
+    check("落 2 条提醒记录", len(recs) == 2)
+    check("records 表不受影响", db.query_records(u["id"]) == [])
+    rows = db.query_medication_reminders(u["id"])
+    check("提醒表命中 2 条", len(rows) == 2)
+    check("提醒来源线程/轮次", rows[0]["source_thread_id"] == thread["id"] and rows[0]["source_turn"] == 1)
+    check("提醒关键词过滤", [r["value"] for r in db.query_medication_reminders(u["id"], "用法")]
+          == ["一天一次，早上"])
+    ev = db.list_events(thread["id"])
+    check("approval_requested 事件已落", any(e["kind"] == "approval_requested" for e in ev))
+
+    # 拒绝不落提醒表
+    appr2 = provider["create_medication_approval"](
+        [{"item": "药品", "value": "阿司匹林"}], "阿司匹林")
+    record_service.decide(u["id"], appr2["id"], "reject")
+    check("拒绝不落提醒表", len(db.query_medication_reminders(u["id"])) == 2)
+
+    # 重复内容去重
+    appr3 = provider["create_medication_approval"](entries, "重复")
+    status3, _, recs3 = record_service.decide(u["id"], appr3["id"], "approve")
+    check("重复提醒内容去重", status3 == "ok" and len(recs3) == 0
+          and len(db.query_medication_reminders(u["id"])) == 2)
+
+    # 类别校验：提醒只允许 药品/用法/备注，档案类别（如 疾病史）不合法
+    def expect_error(name, entries):
+        try:
+            provider["create_medication_approval"](entries, "s")
+            raise AssertionError(f"FAIL: {name} 未抛错")
+        except ValueError:
+            PASSED.append(name)
+            print(f"  PASS {name}")
+
+    expect_error("提醒非法类别（疾病史）", [{"item": "疾病史", "value": "高血压"}])
+    expect_error("提醒非法类别（剂量）", [{"item": "剂量", "value": "5mg"}])
+    expect_error("提醒空条目", [])
+    check("校验失败不产生审批", db.list_pending_approvals(u["id"]) == [])
+
+
 def main():
     test_approval_lifecycle()
     test_reject_and_expiry()
     test_isolation_and_query()
     test_dedupe_and_provider_flow()
     test_provider_validation()
+    test_medication_reminder_flow()
     print(f"\n全部通过: {len(PASSED)} 项")
 
 
