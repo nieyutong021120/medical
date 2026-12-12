@@ -108,14 +108,17 @@ class ToolRegistry:
 
 def summarize_chunks(chunks, limit: int = SUMMARY_MAX_ITEMS,
                      snippet: int = ANSWER_SNIPPET) -> str:
-    """压缩检索结果为文本摘要（问题+答案截断+科室+评分+ID），控制回传 token。"""
+    """压缩检索结果为文本摘要（问题+答案截断+科室+质量分+精排分+ID），控制回传 token。
+    精排分为交叉编码器 sigmoid 分数（0~1，越大越相关），供决策 LLM 判断检索充分性。"""
     lines = []
     for i, c in enumerate(chunks[:limit]):
         answer = (c.metadata.get("answer", "") or "")[:snippet]
+        rs = c.metadata.get("rerank_score")
         lines.append(
             f"[{i + 1}] 问题: {c.page_content}\n"
             f"回答(节选): {answer}\n"
             f"科室: {c.metadata.get('label', '')} | 质量分: {c.metadata.get('score', 0)} | "
+            f"精排分: {rs if rs is not None else '-'} | "
             f"ID: {c.metadata.get('chunk_id', '')}"
         )
     return "\n\n".join(lines)

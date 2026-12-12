@@ -2,8 +2,9 @@
 医疗智能助手RAG系统 - 主程序
 
 流程：功能决策循环(LLM 决策 -> Harness 执行 -> 观察反馈 -> 继续/终结)
-        -> [作答] 置信度闸门 -> 生成 -> [追问] 直接回复 -> [拒答] 拒答话术
+        -> [作答] 基于检索证据生成 -> [追问] 直接回复 -> [拒答] 拒答话术
       统一决策空间（Batch D）：问询/档案/用药提醒单入口合一，模型按消息自行路由。
+      检索充分性由决策 LLM 依据内容与精排分综合判断（无硬阈值闸门）。
 导诊科室与相关疾病为检索副产品：top-k 的 label 按 rrf_score 加权投票、
 related_diseases 聚合去重，零额外模型调用。
 """
@@ -28,6 +29,7 @@ from kb_modules.agent_loop import (
 from kb_modules.department_router import DepartmentRouter
 from kb_modules.qdrant_store import DepartmentQdrantStore
 from kb_modules.qdrant_retrieval import QdrantRetrievalModule
+from kb_modules.rerank import RerankModule
 
 load_dotenv()
 
@@ -157,11 +159,12 @@ class MedicalSystem:
         self.qdrant_store.load()
         bm25_by_dept, bm25_full = self._load_dept_bm25()
         router = DepartmentRouter(model_name=self.config.llm_model)
+        reranker = (RerankModule(model_name=self.config.rerank_model)
+                    if self.config.rerank_enabled else None)
         self.retrieval = QdrantRetrievalModule(
             self.qdrant_store, bm25_by_dept, bm25_full, router,
             retriever_k=self.config.retriever_k,
-            rrf_confidence_threshold=self.config.rrf_confidence_threshold,
-            dist_confidence_threshold=self.config.dist_confidence_threshold,
+            reranker=reranker,
         )
 
     # ------------------------------------------------------------------ #
@@ -184,18 +187,6 @@ class MedicalSystem:
             if len(out) >= limit:
                 break
         return out
-
-    def _evidence_confident(self, chunks) -> bool:
-        """检索置信度闸门（双信号 OR）：两路共识(rrf) 或 向量语义足够近(dist) 即放行。
-        单信号盲区：rrf 对高频话题误杀（两路各推正确文档、共识分低，如"感冒"）；
-        dist 对关键词形态无区分度。"""
-        if not chunks:
-            return False
-        meta = chunks[0].metadata
-        if meta.get("rrf_score", 0.0) >= self.config.rrf_confidence_threshold:
-            return True
-        dist = meta.get("vector_top1_dist")  # Qdrant 相似度已换算为 1-cos（越小越相关）
-        return dist is not None and dist <= self.config.dist_confidence_threshold
 
     @staticmethod
     def _emit(sink, kind: str, text: str = None, **payload):
@@ -225,7 +216,7 @@ class MedicalSystem:
           末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason,
                       proposal, record_entries}
         feature：功能名（统一为 unified；未注册的旧值回退统一模板）。
-        终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术 |
+        终结映射：answer→route="agent"（检索证据生成）| clarify→追问 | reject→拒答话术 |
           answer_proposal→record_proposal/medication_proposal（按 action_type 区分，
           提案随审批卡 + 检索证据并行作答）| record_answer/record_guide→档案作答/引导。
         调用次数预算：快速=2（决策+生成），澄清=1，拒答=1，换词二次检索作答=3，
@@ -320,7 +311,7 @@ class MedicalSystem:
             return {"route": route, "answer": prep["clarification"], "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
         if route in ('record_proposal', 'medication_proposal'):
-            # Batch D2：提案类路由并行走检索作答——检索证据过置信度闸门则生成基于检索的
+            # Batch D2：提案类路由并行走检索作答——有检索证据则生成基于检索的
             # 实质回复（附 sources/科室/相关疾病）；检索无证据时回退确认引导话术。
             # 两种情况下审批卡均随 approval 字段返回（前端按 action_type 渲染）。
             kind = "medication" if route == "medication_proposal" else "record"
@@ -328,7 +319,7 @@ class MedicalSystem:
             chunks = prep.get("chunks") or []
             answer, sources = None, []
             department, related_diseases = "", []
-            if chunks and self._evidence_confident(chunks):
+            if chunks:
                 answer = _generate_guarded(self.generation.generate_answer,
                                            question, chunks, history, memory=memory,
                                            proposal=prep["proposal"])
@@ -353,7 +344,8 @@ class MedicalSystem:
         if route == 'record_guide':
             return {"route": route, "answer": RECORD_GUIDE_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": question}
-        if not self._evidence_confident(chunks):
+        if not chunks:
+            # 防御：检索无任何证据时不得进入生成（循环引擎正常应走追问/拒答，此分支仅兜底）
             return {"route": "no_match", "answer": NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
@@ -404,14 +396,14 @@ class MedicalSystem:
             yield prep["clarification"]
             return
         if route in ('record_proposal', 'medication_proposal'):
-            # Batch D2：提案类路由并行走检索作答（证据过闸门→检索作答；否则回退引导话术），
+            # Batch D2：提案类路由并行走检索作答（有证据→检索作答；否则回退引导话术），
             # 审批卡随 meta.approval 下发，回答随 delta 下发
             kind = "medication" if route == "medication_proposal" else "record"
             entries = (prep["proposal"] or {}).get("items") or []
             chunks = prep.get("chunks") or []
             answer, sources = None, []
             department, related_diseases = "", []
-            if chunks and self._evidence_confident(chunks):
+            if chunks:
                 answer = _generate_guarded(self.generation.generate_answer,
                                            question, chunks, history, memory=memory,
                                            proposal=prep["proposal"])
@@ -439,7 +431,8 @@ class MedicalSystem:
                    "rewritten_query": question}
             yield RECORD_GUIDE_ANSWER
             return
-        if not self._evidence_confident(chunks):
+        if not chunks:
+            # 防御：检索无任何证据时不得进入生成（循环引擎正常应走追问/拒答，此分支仅兜底）
             yield {"route": "no_match", "sources": [], "department": "", "related_diseases": [],
                    "rewritten_query": rewritten}
             yield NO_MATCH_ANSWER

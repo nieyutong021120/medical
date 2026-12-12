@@ -23,10 +23,10 @@ class MedicalConfig:
     # 检索配置
     top_k: int = 5          # 最终返回的参考QA数量
     retriever_k: int = 10   # 单路(向量/BM25)召回候选数，供RRF融合
-    # 置信度闸门（双信号 OR）：top-1 rrf 共识分 >= rrf 阈值，或 向量最近邻距离(1-cos) <= dist 阈值，即放行。
-    # 单信号各有盲区：rrf 对高频话题误杀（两路各推正确文档、共识分低）；dist 对关键词形态无区分度。
-    rrf_confidence_threshold: float = 0.028   # rrf 共识分下限（两路前 10 共识）
-    dist_confidence_threshold: float = 0.28   # 向量最近邻 1-cos 距离上限（临时值，需评测扫参标定）
+
+    # 精排配置（RRF 融合后交叉编码器重排，只影响最终顺序、不参与闸门判定）
+    rerank_enabled: bool = True
+    rerank_model: str = "BAAI/bge-reranker-base"
 
     # 生成配置
     temperature: float = 0.2

@@ -1,11 +1,12 @@
 """
-Qdrant 分科室混合检索模块（先定科室再检索 + 闸门不过回退全库）
+Qdrant 分科室混合检索模块（先定科室再检索，纯管线无闸门）
 
 链路：
-  科室判定(LLM, 缓存) -> 该科室 collection 向量 + 该科室 BM25 -> RRF融合 + 质量加权
-  -> 置信度闸门(双信号OR)未过 -> 全库向量 + 全库 BM25 兜底重排。
-向量侧相似度统一换算为 vector_score = 1 - cos（越小越相关），闸门阈值由
-config.dist_confidence_threshold 提供（临时值，待评测扫参标定）。
+  科室判定(LLM, 缓存) -> 该科室 collection 向量 top-k + 该科室 BM25 top-k
+  -> RRF融合 + 质量加权 -> 候选池取前 rerank_pool 条
+  -> 交叉编码器精排(bge-reranker) -> top_k。
+检索充分性不再由硬阈值闸门判定：精排分数随结果交给决策 LLM，
+由循环引擎综合判断（换词重搜 / 追问 / 作答），无"未过闸门回退全库"分支。
 """
 
 import logging
@@ -14,26 +15,27 @@ from typing import Dict, List, Optional
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
 
+from .rerank import RerankModule
 from .retrieval import rrf_rerank
 
 logger = logging.getLogger(__name__)
 
 
 class QdrantRetrievalModule:
-    """Qdrant 分科室混合检索：科室路由 -> 混合召回 -> RRF -> 闸门 -> 全库兜底。"""
+    """Qdrant 分科室混合检索：科室路由 -> 混合召回 -> RRF -> 候选池 -> 精排 -> top_k。"""
 
     def __init__(self, store, bm25_by_dept: Dict[str, BaseRetriever],
                  bm25_full: BaseRetriever, router,
                  retriever_k: int = 10,
-                 rrf_confidence_threshold: float = 0.028,
-                 dist_confidence_threshold: float = 0.28):
+                 reranker: Optional[RerankModule] = None,
+                 rerank_pool: int = 10):
         self.store = store
         self.bm25_by_dept = bm25_by_dept
-        self.bm25_full = bm25_full
+        self.bm25_full = bm25_full  # 全库兜底 BM25 保留（闸门已移除，当前链路未用）
         self.router = router
         self.retriever_k = retriever_k
-        self.rrf_confidence_threshold = rrf_confidence_threshold
-        self.dist_confidence_threshold = dist_confidence_threshold
+        self.reranker = reranker
+        self.rerank_pool = rerank_pool  # RRF 融合后送入精排的候选数
         for r in bm25_by_dept.values():
             if r is not None:
                 r.k = retriever_k
@@ -49,18 +51,11 @@ class QdrantRetrievalModule:
                 return dept
         return self.router.classify(query)
 
-    @staticmethod
-    def _attach_top1(reranked: List[Document], top1_dist: Optional[float]):
-        if top1_dist is not None:
-            for doc in reranked:
-                doc.metadata["vector_top1_dist"] = top1_dist
-
-    def _confident(self, reranked: List[Document], top1_dist: Optional[float]) -> bool:
-        if not reranked:
-            return False
-        if reranked[0].metadata.get("rrf_score", 0.0) >= self.rrf_confidence_threshold:
-            return True
-        return top1_dist is not None and top1_dist <= self.dist_confidence_threshold
+    def _finalize(self, query: str, reranked: List[Document], top_k: int) -> List[Document]:
+        """候选池截取 -> 精排 -> top_k；未配置精排时按融合序直接截断。"""
+        if self.reranker is not None:
+            reranked = self.reranker.rerank(query, reranked[:self.rerank_pool])
+        return reranked[:top_k]
 
     # ------------------------------------------------------------------ #
     def hybrid_search(self, query: str, top_k: int = 5, filters: Dict = None) -> List[Document]:
@@ -70,19 +65,6 @@ class QdrantRetrievalModule:
         vector_docs = self.store.search(dept, qv, self.retriever_k)
         bm25 = self.bm25_by_dept.get(dept)
         bm25_docs = bm25.invoke(query) if bm25 is not None else []
-        top1 = vector_docs[0].metadata["vector_score"] if vector_docs else None
         reranked = rrf_rerank(vector_docs, bm25_docs)
-        self._attach_top1(reranked, top1)
-        if self._confident(reranked, top1):
-            logger.info(f"科室检索放行: 科室={dept} 候选{len(reranked)}条")
-            return reranked[:top_k]
-
-        # 科室路由未过闸门 -> 全库兜底（路由误判会直接杀召回；最终闸门仍由主程序判定）
-        logger.info(f"科室检索未过闸门(科室={dept})，回退全库检索")
-        full_vec = self.store.search_all(qv, self.retriever_k)
-        full_top1 = full_vec[0].metadata["vector_score"] if full_vec else None
-        reranked_full = rrf_rerank(full_vec, self.bm25_full.invoke(query))
-        self._attach_top1(reranked_full, full_top1)
-        for doc in reranked_full:
-            doc.metadata["fallback"] = True
-        return reranked_full[:top_k]
+        logger.info(f"科室检索: 科室={dept} 融合候选{len(reranked)}条")
+        return self._finalize(query, reranked, top_k)

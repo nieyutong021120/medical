@@ -154,7 +154,7 @@ class DepartmentQdrantStore:
 
     def search_all(self, query_vector: List[float], k: int) -> List[Document]:
         """全库兜底检索：逐 collection 召回 k 条后按相似度合并取 top-k。
-        仅闸门未过/科室路由失败时使用，17 次轻量查询可接受。"""
+        置信度闸门已移除，当前生产链路未调用；保留供评测/后续兜底实验使用。"""
         docs = []
         for dept in self.departments:
             docs.extend(self.search(dept, query_vector, k))

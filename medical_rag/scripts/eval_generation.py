@@ -232,6 +232,7 @@ def main():
     from kb_modules.qdrant_store import DepartmentQdrantStore
     from kb_modules.qdrant_retrieval import QdrantRetrievalModule
     from kb_modules.department_router import DepartmentRouter
+    from kb_modules.rerank import RerankModule
     from kb_modules.generation import GenerationModule
 
     cfg = MedicalConfig(
@@ -257,11 +258,11 @@ def main():
     with open(full_path, "rb") as f:
         bm25_full = pickle.load(f)
     router = DepartmentRouter(model_name=cfg.llm_model)
+    reranker = RerankModule(model_name=cfg.rerank_model) if cfg.rerank_enabled else None
     ret = QdrantRetrievalModule(
         store, bm25_by_dept, bm25_full, router,
         retriever_k=cfg.retriever_k,
-        rrf_confidence_threshold=cfg.rrf_confidence_threshold,
-        dist_confidence_threshold=cfg.dist_confidence_threshold,
+        reranker=reranker,
     )
     gen = GenerationModule(model_name=cfg.llm_model, temperature=cfg.temperature,
                            max_tokens=cfg.max_tokens)
@@ -274,6 +275,7 @@ def main():
         max_retries=5,
     )
     print(f"生成模型: {cfg.llm_model} (temperature={cfg.temperature})；裁判同模型 (temperature=0)")
+    print(f"精排: {'开启 ' + cfg.rerank_model if cfg.rerank_enabled else '关闭'}")
     print(f"调用间隔: {args.interval}s；每条题 5 次调用（A生成/B生成/A盲评/B盲评/B忠实性）")
 
     questions = build_questions(ing, args.routing_path, seed=args.seed)
