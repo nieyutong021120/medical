@@ -98,6 +98,7 @@ class DepartmentQdrantStore:
                 vectors_config=VectorParams(size=self.vector_size, distance=Distance.COSINE),
             )
             for s in range(0, len(rows), UPSERT_BATCH):
+                batch = rows[s:s + UPSERT_BATCH]
                 self.client.upsert(
                     collection_name=name,
                     points=[
