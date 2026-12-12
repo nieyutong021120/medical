@@ -11,7 +11,6 @@ router = APIRouter(tags=["conversations"])
 
 @router.get("/api/conversations")
 def get_conversations(user: dict = Depends(current_user)):
-    # 旧：cid: str = Depends(client_id)（Cookie 匿名身份）
     return conversation_service.list_conversations(user["id"])
 
 

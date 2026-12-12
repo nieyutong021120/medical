@@ -293,7 +293,7 @@ def register_unified_tools(registry: ToolRegistry, retrieval, default_top_k: int
 class AgentLoop:
     """决策-执行-反馈循环引擎：LLM 决策 → Harness 执行 → 观察反馈 → 继续/终结。"""
 
-    def __init__(self, registry: ToolRegistry, model_name: str = "glm-5.3-flash",
+    def __init__(self, registry: ToolRegistry, model_name: str = "deepseek-flash-2",
                  temperature: float = 0.2):
         self.registry = registry
         api_key = os.getenv("API_KEY")

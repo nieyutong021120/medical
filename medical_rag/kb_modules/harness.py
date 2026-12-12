@@ -3,9 +3,9 @@ Harness 执行器（Batch A 循环与工具）：工具注册表 + 统一执行�
 
 设计要点：
 - 注册表存无状态"工具定义"（Tool.build 工厂）；每次运行 bind(names, ctx) 生成绑定实例
-  （langchain 工具，闭包持有本次运行的 RunContext），避免并发请求串扰（沿用旧 agent.py 思路）。
+  （langchain 工具，闭包持有本次运行的 RunContext），避免并发请求串扰。
 - execute() 统一执行管道：未知工具 / 参数异常 / 执行异常全部转为 ToolResult 观察文本
-  反馈给 LLM，由 LLM 决定换工具还是终结（旧代码是直接回退快速路径）。
+  反馈给 LLM，由 LLM 决定换工具还是终结。
 - 观察文本统一截断（ANSWER_SNIPPET），控制回传 token 消耗。
 """
 

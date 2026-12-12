@@ -1,13 +1,13 @@
 """
-Qdrant 分科室向量库（方案1：专用向量库 + 按科室划分存储）
+Qdrant 分科室向量库（专用向量库 + 按科室划分存储）
 
 - 本地嵌入式模式（path 落盘，免 Docker）；同一目录同一时刻只允许一个进程打开，
   构建（scripts/build_qdrant.py）与后端服务不能同时运行。
 - 每科室一个 collection（medqa_XX），Qdrant collection 名不允许中文，中文科室名
   经 dept_index.json 互映射（collection 名按科室枚举下标确定，可复现）。
-- 向量侧仍为 question 单文本嵌入（bge-small-zh-v1.5，归一化后余弦），payload 携带
+- 向量侧为 question 单文本嵌入（bge-small-zh-v1.5，归一化后余弦），payload 携带
   chunk_id/answer/score/label/related_diseases/source_id；检索重建的 Document 元数据
-  与 FAISS 路径一致（RRF/闸门/投票逻辑零改动）。
+  供 RRF/闸门/投票逻辑消费。
 - 向量相似度统一换算为 vector_score = 1 - 余弦（越小越相关），供闸门与兜底判定。
 - 增量 upsert 以稳定 chunk_id（uuid5 映射点 ID）为前提，重复写入即覆盖。
 """

@@ -1,7 +1,7 @@
 "use client";
 
 // 知识库概览（改自 components/hr/KnowledgePanel.jsx）：
-// 旧：浏览24条虚构政策。现：数据集统计 + 真实样例QA浏览（完整17.8万条在后端索引中）
+// 数据集统计 + 真实样例QA浏览（完整 17.8 万条在后端 Qdrant 索引中）
 import { useEffect, useMemo, useRef, useState } from "react";
 import { animate, stagger } from "animejs";
 import Icon from "./Icons.jsx";

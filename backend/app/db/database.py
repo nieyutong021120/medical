@@ -2,7 +2,7 @@
 
 标准库 sqlite3，WAL 模式，每请求独立连接（线程安全，配合 FastAPI sync 端点线程池）。
 DB 文件 backend/data/medical_assistant.db。七表：
-conversations.client_id 列现存用户 id（旧 Cookie 匿名 id 数据已弃用）；
+conversations.client_id 列现存用户 id；
 消息核心字段进列，kind 相关的异构字段（points/note/sources/...）进 payload_json，
 fresh（打字机瞬时态）不落盘。删除会话级联删除其消息。
 threads/events（P0 新增）：Agent 任务执行层——线程状态机 + 不可变事件流。
@@ -21,7 +21,6 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-# 旧：DB_PATH = Path(__file__).resolve().parent / "data" / "hr_assistant.db"（HR主题，已改医疗）
 DB_PATH = Path(__file__).resolve().parents[2] / "data" / "medical_assistant.db"
 
 # 进列的核心字段；其余（除 fresh）序列化进 payload_json

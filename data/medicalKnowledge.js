@@ -1,7 +1,7 @@
 // 医疗问答助手的"内容层"（改自 data/hrKnowledge.js，延续数据与界面分离）。
-// 旧：6大类24条虚构公司政策。现：真实华佗数据集(Huatuo-Lite)的样例QA与科室信息。
+// 内容为真实华佗数据集(Huatuo-Lite)的样例QA与科室信息。
 // SAMPLE_QA 全部抽自 format_data.jsonl 的 score=5 子集（id 为数据集原始 id）；
-// 完整 17.8 万条知识库在后端 FAISS 索引中，这里只放浏览页展示用的样例。
+// 完整 17.8 万条知识库在后端 Qdrant 分科室索引中，这里只放浏览页展示用的样例。
 
 export const ASSISTANT = {
   name: "华佗医疗智能助手",

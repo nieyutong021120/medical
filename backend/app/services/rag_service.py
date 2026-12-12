@@ -1,6 +1,6 @@
 """RAG 系统引导与访问：加载 medical_rag、生命周期初始化、就绪检查。
 
-medical_rag 包本身保持独立不动，这里沿用旧 backend/main.py 的 importlib 引导方式。
+medical_rag 引擎保持独立（不依赖 FastAPI），这里用 importlib 动态加载其 main.py。
 """
 
 import importlib.util
@@ -31,10 +31,11 @@ DISCLAIMER = rag_generation.DISCLAIMER.strip().lstrip("-").strip()
 
 
 def initialize(app: FastAPI) -> None:
-    """lifespan 启动段：建索引/加载知识库，挂到 app.state。"""
+    """lifespan 启动段：加载 Qdrant 分科室知识库，挂到 app.state。"""
     config = rag.MedicalConfig(
-        data_path=str(settings.DATA_PATH),
-        index_save_path=str(settings.INDEX_PATH),
+        clean_data_path=str(settings.CLEAN_DATA_PATH),
+        clean_embedding_path=str(settings.CLEAN_EMBEDDING_PATH),
+        qdrant_path=str(settings.QDRANT_PATH),
     )
     system = rag.MedicalSystem(config)
     system.initialize_system()

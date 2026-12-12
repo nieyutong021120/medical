@@ -1,9 +1,9 @@
 """
-数据摄入模块 - 华佗QA对加载（改自 hr_compliance_rag/kb_modules/ingestion.py）
+数据摄入模块 - 清洗后QA对加载与统计
 
-旧：法规Markdown按条分块(父文档/子块两级)。QA对天然即一个检索单元，无需分块。
+读取数据清洗管线产物（format_data_clean.jsonl，含稳定 chunk_id 与 source_id 溯源）。
 关键设计：向量侧 page_content=question（question-to-question 匹配提升召回精度），
-BM25侧语料=question+answer（药名/症状词仅出现在答案中时也能被关键词召回）。
+BM25侧语料=question+answer（药名/症状词仅出现在答案中时也能被关键词召回，由 build_qdrant.py 组装）。
 """
 
 import json
@@ -25,37 +25,8 @@ class IngestionModule:
         self.documents: List[Document] = []
         self._stats = None
 
-    def load_documents(self) -> List[Document]:
-        path = Path(self.data_path)
-        if not path.exists():
-            raise FileNotFoundError(f"数据文件不存在: {path}")
-        logger.info(f"正在加载QA数据: {path}")
-        docs, skipped = [], 0
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                d = json.loads(line)
-                q = (d.get("question") or "").strip()
-                a = (d.get("answer") or "").strip()
-                if not q or not a:
-                    skipped += 1
-                    continue
-                docs.append(Document(
-                    page_content=q,
-                    metadata={
-                        "chunk_id": str(d["id"]),
-                        "answer": a,
-                        "score": int(d.get("score", 4)),
-                        "label": d.get("label", "其他"),
-                        "related_diseases": d.get("related_diseases", ""),
-                        "source": "Huatuo-Lite",
-                    },
-                ))
-        self.documents = docs
-        logger.info(f"加载完成: {len(docs)} 条QA对，跳过空字段 {skipped} 条")
-        return docs
-
     def load_clean_documents(self) -> List[Document]:
-        """加载清洗后数据（qdrant 后端用）：chunk_id 已是稳定ID，source_id 溯源原 id。"""
+        """加载清洗后数据：chunk_id 已是稳定ID，source_id 溯源原 id。"""
         path = Path(self.data_path)
         if not path.exists():
             raise FileNotFoundError(f"数据文件不存在: {path}")
@@ -84,16 +55,6 @@ class IngestionModule:
         self.documents = docs
         logger.info(f"加载完成: {len(docs)} 条QA对，跳过空字段 {skipped} 条")
         return docs
-
-    def get_bm25_documents(self) -> List[Document]:
-        """BM25语料：question+answer，chunk_id 与向量侧一致供RRF去重"""
-        return [
-            Document(
-                page_content=doc.page_content + "\n" + doc.metadata["answer"],
-                metadata=doc.metadata,
-            )
-            for doc in self.documents
-        ]
 
     def get_statistics(self) -> dict:
         if self._stats is None:

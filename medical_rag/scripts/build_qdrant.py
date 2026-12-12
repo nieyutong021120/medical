@@ -1,12 +1,11 @@
-"""离线构建 Qdrant 分科室向量库 + 分科室/全库倒排 BM25 索引（批次一~三配套脚本）
+"""离线构建 Qdrant 分科室向量库 + 分科室/全库倒排 BM25 索引
 
 运行（仓库根目录）：
   python medical_rag/scripts/build_qdrant.py
 
 流程：清洗产物缺失时先跑 data/clean_pipeline.py -> 读清洗数据 + 复用问题向量
 -> 按科室重建 Qdrant collection 并入库 -> 构建/缓存分科室倒排 BM25 + 全库兜底 BM25。
-与 build_index.py（FAISS 路径）并存互不影响；qdrant_db 目录同时只允许一个进程打开，
-构建期间不要启动后端。
+qdrant_db 目录同时只允许一个进程打开，构建期间不要启动后端。
 """
 
 import os

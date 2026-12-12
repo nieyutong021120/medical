@@ -4,7 +4,6 @@
 // - 新增 SSE 真流式渲染（msg.streaming 时文本随 delta 增长，不再用本地打字机模拟）
 // - 新增科室徽章(msg.department)与相关疾病标签(msg.related_diseases)
 // - 溯源从"法条链接"改为"参考QA卡片"（点击打开抽屉）
-// 旧：points/contact/suggestions/confidence/related 等HR静态知识分支已移除
 import { useEffect, useRef, useState } from "react";
 import { animate } from "animejs";
 import Icon from "./Icons.jsx";
@@ -196,7 +195,6 @@ export default function ChatMessage({ msg, onCopy, onFeedback, onOpenSource, onA
           {revealed && msg.sources && msg.sources.length > 0 && (
             <div className="bot-sources" style={{ animationDelay: `${tailDelay * 0.5}ms` }}>
               <span className="inline-flex items-center gap-[5px] self-start text-xs text-fg-muted [&_svg]:size-[14px]"><Icon.doc /> 参考问答（{msg.sources.length}）</span>
-              {/* 旧：chip 直接作为 bot-sources 的 flex 子项（宽度随文本、换行错乱）；现套等宽网格容器 */}
               <div className="source-list">
                 {msg.sources.map((s, i) => (
                   <button key={s.id || i} className="source-chip" title={s.answer} onClick={() => onOpenSource(s)}>

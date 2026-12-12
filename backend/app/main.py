@@ -27,7 +27,6 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Medical Assistant RAG API", lifespan=lifespan)
-# 旧：allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"]（写死前端来源）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.FRONTEND_URL],

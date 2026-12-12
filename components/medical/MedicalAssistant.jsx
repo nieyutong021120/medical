@@ -4,7 +4,6 @@
 // - 问答改为 SSE 真流式（meta 先到→渲染溯源/科室，delta 逐步填充回答）
 // - 顶栏状态与欢迎页统计来自 /api/health 实测
 // 会话管理（后端SQLite+JWT用户身份、乐观渲染、撤销删除）逻辑原样沿用。
-// 旧：身份为 Cookie 匿名 client_id；现改 JWT 登录认证（lib/auth.js + AuthPanel）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import Icon from "./Icons.jsx";
 import Sidebar from "./Sidebar.jsx";
@@ -13,7 +12,6 @@ import KnowledgePanel from "./KnowledgePanel.jsx";
 import SourceDrawer from "./SourceDrawer.jsx";
 import AuthPanel from "./AuthPanel.jsx";
 import { ASSISTANT, FALLBACK_STATS } from "../../data/medicalKnowledge.js";
-// 旧：import { askBackend, askBackendStream, fetchHealth }（askBackend 为 SSE 失败回退，已弃用）
 import { askBackendStream, fetchHealth, decideApproval as apiDecideApproval } from "../../lib/medicalApi.js";
 import { API_BASE } from "../../lib/config.js";
 import { getToken, fetchMe, logout as authLogout } from "../../lib/auth.js";
@@ -55,38 +53,6 @@ export default function MedicalAssistant() {
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(null), action ? 6000 : 3200);
   }, []);
-
-  // 旧：首次挂载直接按 Cookie 身份加载历史（无登录概念）；现拆为"身份校验"+"登录后加载"两步。
-  // useEffect(() => {
-  //   if (!bootRef.current) {
-  //     bootRef.current = true;
-  //     (async () => {
-  //       try {
-  //         const list = await fetchConversations();
-  //         const nonEmpty = list.filter((c) => c.messages.length > 0);
-  //         let empty = list.find((c) => c.messages.length === 0);
-  //         if (!empty) {
-  //           empty = await createConversation({ title: "新对话", createdAt: Date.now() });
-  //         }
-  //         setConversations([empty, ...nonEmpty]);
-  //         setActiveId(empty.id);
-  //       } catch {
-  //         const fresh = { id: tmpId(), title: "新对话", createdAt: Date.now(), messages: [] };
-  //         setConversations([fresh]);
-  //         setActiveId(fresh.id);
-  //         showToast("无法加载对话历史（后端未启动）");
-  //       } finally {
-  //         setHydrated(true);
-  //       }
-  //     })();
-  //     fetchHealth()
-  //       .then((h) => { setStats(h.stats); setOnline(true); })
-  //       .catch(() => { setStats(FALLBACK_STATS); setOnline(false); });
-  //   }
-  //   return () => {
-  //     if (toastTimer.current) clearTimeout(toastTimer.current);
-  //   };
-  // }, [showToast]);
 
   // 挂载：有 token 则向 /api/auth/me 校验，无/失效进登录页；健康检查与登录无关，照常拉取。
   useEffect(() => {
@@ -247,7 +213,7 @@ export default function MedicalAssistant() {
     if (firstMessage) patchConversation(convId, { title }).catch(() => {});
     setPending(true);
 
-    // 旧：askBackend(text).then(pushBot)（一次性返回后本地打字机模拟；现改SSE真流式）
+    // SSE 流式问答：meta 先到→渲染溯源/科室，delta 逐步填充回答
     const botId = tmpId();
     let metaSeen = false;
     let botMsg = null;
@@ -282,8 +248,7 @@ export default function MedicalAssistant() {
     };
     const failBot = (err) => {
       const detail = err.name === "AbortError" ? "请求超时" : (err.message || "网络错误");
-      // 旧：所有失败统一提示"无法连接后端"；现区分限流/网络错误/问答失败
-      // const errText = `无法连接医疗后端（${API_BASE}）：${detail}。请先启动后端服务后重试。`;
+      // 区分限流/网络错误/问答失败三类提示
       const rateLimited = /429|rate ?limit|RPM|too many requests/i.test(detail);
       let errText;
       if (rateLimited) {
@@ -320,20 +285,7 @@ export default function MedicalAssistant() {
       onDelta: (_d, full) => patchMsg(convId, botId, (m) => ({ ...m, text: full })),
     })
       .then((result) => finishBot(result.answer || ""))
-      .catch((err) => {
-        // 旧：SSE 未建立时回退一次性接口 /api/ask；会双倍消耗 LLM 调用（RPM=3 易 429），已弃用
-        // if (!metaSeen) {
-        //   try {
-        //     const result = await askBackend(text);
-        //     metaSeen = true;
-        //     setPending(false);
-        //     insertBot(result);
-        //     finishBot(result.answer || "");
-        //     return;
-        //   } catch { /* 回退也失败，走错误气泡 */ }
-        // }
-        failBot(err);
-      })
+      .catch((err) => failBot(err))
       .finally(() => { setPending(false); setToolStatus(""); });
   }, [activeId, pending, conversations, showToast, swapMsgId, patchMsg]);
 

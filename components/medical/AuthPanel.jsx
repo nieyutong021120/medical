@@ -1,6 +1,6 @@
 "use client";
 
-// 登录/注册面板：替代旧 Cookie 匿名身份，JWT 认证入口。
+// 登录/注册面板：JWT 认证入口（成功回调 onAuthed）。
 import { useState } from "react";
 import { login, register } from "../../lib/auth.js";
 

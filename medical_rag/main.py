@@ -1,5 +1,5 @@
 """
-医疗智能助手RAG系统 - 主程序（改自 hr_compliance_rag/main.py）
+医疗智能助手RAG系统 - 主程序
 
 流程：功能决策循环(LLM 决策 -> Harness 执行 -> 观察反馈 -> 继续/终结)
         -> [作答] 置信度闸门 -> 生成 -> [追问] 直接回复 -> [拒答] 拒答话术
@@ -19,13 +19,7 @@ sys.path.append(str(Path(__file__).parent))
 
 from dotenv import load_dotenv
 from config import DEFAULT_CONFIG, MedicalConfig
-from kb_modules import (
-    IngestionModule,
-    IndexingModule,
-    RetrievalModule,
-    DialogueModule,
-    GenerationModule,
-)
+from kb_modules import IngestionModule, GenerationModule
 from kb_modules.harness import ToolRegistry
 from kb_modules.agent_loop import (
     AgentLoop, FEATURE_SPECS, register_unified_tools,
@@ -88,43 +82,24 @@ class MedicalSystem:
     def __init__(self, config: MedicalConfig = None):
         self.config = config or DEFAULT_CONFIG
         self.ingestion: IngestionModule = None
-        self.indexing: IndexingModule = None
-        self.retrieval: RetrievalModule = None
+        self.retrieval: QdrantRetrievalModule = None
         self.qdrant_store: DepartmentQdrantStore = None
-        self.dialogue: DialogueModule = None
         self.generation: GenerationModule = None
         self.harness: ToolRegistry = None
         self.loop: AgentLoop = None
 
-        required_data = (self.config.clean_data_path
-                         if self.config.vector_backend == "qdrant"
-                         else self.config.data_path)
-        if not Path(required_data).exists():
-            raise FileNotFoundError(f"数据文件不存在: {required_data}")
+        if not Path(self.config.clean_data_path).exists():
+            raise FileNotFoundError(f"数据文件不存在: {self.config.clean_data_path}")
         if not os.getenv("API_KEY"):
             raise ValueError("请设置 API_KEY 环境变量")
 
     def initialize_system(self):
         print("正在初始化医疗RAG系统...")
-        self.ingestion = IngestionModule(
-            self.config.clean_data_path if self.config.vector_backend == "qdrant"
-            else self.config.data_path
-        )
-        if self.config.vector_backend == "qdrant":
-            self.indexing = None
-            self.qdrant_store = DepartmentQdrantStore(
-                path=self.config.qdrant_path,
-                model_name=self.config.embedding_model,
-                retriever_k=self.config.retriever_k,
-            )
-        else:
-            self.indexing = IndexingModule(
-                model_name=self.config.embedding_model,
-                index_save_path=self.config.index_save_path,
-            )
-        self.dialogue = DialogueModule(
-            model_name=self.config.llm_model,
-            temperature=self.config.temperature,
+        self.ingestion = IngestionModule(self.config.clean_data_path)
+        self.qdrant_store = DepartmentQdrantStore(
+            path=self.config.qdrant_path,
+            model_name=self.config.embedding_model,
+            retriever_k=self.config.retriever_k,
         )
         self.generation = GenerationModule(
             model_name=self.config.llm_model,
@@ -135,26 +110,7 @@ class MedicalSystem:
 
     def build_knowledge_base(self):
         print("\n正在构建知识库...")
-        if self.config.vector_backend == "qdrant":
-            self._build_qdrant_knowledge_base()
-        else:
-            self.ingestion.load_documents()
-
-            vectorstore = self.indexing.load_index()
-            if vectorstore is None:
-                print("未找到已保存的向量索引，开始构建新索引（17.8万条，耗时较长）...")
-                vectorstore = self.indexing.build_vector_index(self.ingestion.documents)
-                self.indexing.save_index()
-
-            bm25 = self.indexing.load_bm25_index()
-            if bm25 is None:
-                print("未找到BM25缓存，开始构建...")
-                bm25 = self.indexing.build_bm25_index(
-                    self.ingestion.get_bm25_documents(), k=self.config.retriever_k
-                )
-                self.indexing.save_index()
-
-            self.retrieval = RetrievalModule(vectorstore, bm25, retriever_k=self.config.retriever_k)
+        self._build_qdrant_knowledge_base()
 
         # 循环与工具（Batch A / Batch D）：Harness 工具注册表 + 决策-执行-反馈循环引擎。
         # 统一决策空间（问询/档案/用药提醒单入口合一），模型按消息自行路由；
@@ -176,7 +132,7 @@ class MedicalSystem:
 
     # ------------------------------------------------------------------ #
     def _load_dept_bm25(self):
-        """qdrant 后端：加载分科室 BM25 + 全库兜底 BM25（build_qdrant.py 产物）。"""
+        """加载分科室 BM25 + 全库兜底 BM25（build_qdrant.py 产物）。"""
         by_dept = {}
         for dept in self.qdrant_store.departments:
             p = self.qdrant_store.bm25_path(dept)
@@ -205,7 +161,7 @@ class MedicalSystem:
             self.qdrant_store, bm25_by_dept, bm25_full, router,
             retriever_k=self.config.retriever_k,
             rrf_confidence_threshold=self.config.rrf_confidence_threshold,
-            dist_confidence_threshold=self.config.qdrant_dist_confidence_threshold,
+            dist_confidence_threshold=self.config.dist_confidence_threshold,
         )
 
     # ------------------------------------------------------------------ #
@@ -232,19 +188,14 @@ class MedicalSystem:
     def _evidence_confident(self, chunks) -> bool:
         """检索置信度闸门（双信号 OR）：两路共识(rrf) 或 向量语义足够近(dist) 即放行。
         单信号盲区：rrf 对高频话题误杀（两路各推正确文档、共识分低，如"感冒"）；
-        dist 对关键词形态无区分度（扫参：证据正确/错误距离中位 0.470/0.466）。
-        OR 组合扫参（300Q×5 形态）：整体正确率 75.5%→82.6%，误杀 10.1%→2.9%，漏网 6.2%→10.9%。"""
+        dist 对关键词形态无区分度。"""
         if not chunks:
             return False
         meta = chunks[0].metadata
         if meta.get("rrf_score", 0.0) >= self.config.rrf_confidence_threshold:
             return True
-        dist = meta.get("vector_top1_dist")
-        # qdrant 后端相似度为 1-cos 量纲，与 FAISS L2² 量纲不同，各自独立阈值
-        dist_thr = (self.config.qdrant_dist_confidence_threshold
-                    if self.config.vector_backend == "qdrant"
-                    else self.config.dist_confidence_threshold)
-        return dist is not None and dist <= dist_thr
+        dist = meta.get("vector_top1_dist")  # Qdrant 相似度已换算为 1-cos（越小越相关）
+        return dist is not None and dist <= self.config.dist_confidence_threshold
 
     @staticmethod
     def _emit(sink, kind: str, text: str = None, **payload):
@@ -273,7 +224,7 @@ class MedicalSystem:
           途中 yield {"_event":"tool",…}（工具轨迹，供 SSE 透传；sink 已落库）
           末尾 yield {"_event":"prep", route, chunks, rewritten, clarification, reject_reason,
                       proposal, record_entries}
-        feature：功能名（前端固定传 unified；旧值 inquiry/record 回退统一模板，兼容旧前端）。
+        feature：功能名（统一为 unified；未注册的旧值回退统一模板）。
         终结映射：answer→route="agent"（闸门+生成）| clarify→追问 | reject→拒答话术 |
           answer_proposal→record_proposal/medication_proposal（按 action_type 区分，
           提案随审批卡 + 检索证据并行作答）| record_answer/record_guide→档案作答/引导。
@@ -342,17 +293,16 @@ class MedicalSystem:
                "reject_reason": result["reject_reason"]}
 
     def ask_with_sources(self, question: str, history=None, event_sink=None,
-                         prior_clarification=None, feature: str = "inquiry",
+                         prior_clarification=None, feature: str = "unified",
                          record_provider=None, memory=None) -> dict:
         """后端 API 用：返回 {route, answer, sources, department, related_diseases, rewritten_query, approval}
         event_sink：事件回调（后端写线程事件流）；prior_clarification：上一轮追问内容；
-        feature：功能名（前端固定传 unified，对应功能模板与 threads.type）；
+        feature：功能名（统一为 unified，对应功能模板与 threads.type）；
         record_provider：档案/用药提醒工具 per-request 回调；
         memory：用户健康档案摘要（记忆体系，注入决策与生成）。"""
-        if not all([self.retrieval, self.generation, self.dialogue]):
+        if not all([self.retrieval, self.generation]):
             raise ValueError("请先构建知识库")
 
-        # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
                                          prior_clarification=prior_clarification,
@@ -407,7 +357,6 @@ class MedicalSystem:
             return {"route": "no_match", "answer": NO_MATCH_ANSWER, "sources": [],
                     "department": "", "related_diseases": [], "rewritten_query": rewritten}
 
-        # 旧：answer = self.generation.generate_answer(question, chunks)（单轮）
         answer = _generate_guarded(self.generation.generate_answer, question, chunks,
                                    history, memory=memory)
         if answer is None:
@@ -424,18 +373,17 @@ class MedicalSystem:
         }
 
     def ask_stream(self, question: str, history=None, prior_clarification=None,
-                   feature: str = "inquiry", event_sink=None, record_provider=None,
+                   feature: str = "unified", event_sink=None, record_provider=None,
                    memory=None):
         """SSE 用：途中可 yield {"_event":"tool",…}，随后 yield meta(dict)，再逐段 yield 回答文本(str)
-        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名（固定 unified）；
+        prior_clarification：上一轮追问内容，注入循环引擎决策；feature：功能名（统一为 unified）；
         record_provider：档案/用药提醒工具 per-request 回调（审批信息随 meta.approval 返回）；
         memory：用户健康档案摘要（记忆体系）。
         事件写库：tool 事件由后端从 yield 的片段记录；event_sink 只落 decision/terminate 类
         事件（后端过滤 tool_call 避免双写）。"""
-        if not all([self.retrieval, self.generation, self.dialogue]):
+        if not all([self.retrieval, self.generation]):
             raise ValueError("请先构建知识库")
 
-        # 旧：route, chunks, rewritten = self._retrieve(question, history)（无 Agent 分流）
         prep = None
         for ev in self._run_feature_loop(feature, question, history, sink=event_sink,
                                          prior_clarification=prior_clarification,
@@ -505,7 +453,6 @@ class MedicalSystem:
             "related_diseases": self._collect_diseases(chunks),
             "rewritten_query": rewritten,
         }
-        # 旧：yield from self.generation.generate_answer_stream(question, chunks)（单轮）
         pieces = []
         for piece in self.generation.generate_answer_stream(question, chunks, history,
                                                             memory=memory):
@@ -531,7 +478,6 @@ class MedicalSystem:
                 user_input = input("\n您的问题: ").strip()
                 if user_input.lower() in ['退出', 'quit', 'exit', '']:
                     break
-                # 旧：result = self.ask_with_sources(user_input)（每轮无历史，Agent 追问形同失忆）
                 result = self.ask_with_sources(user_input, history or None)
                 print(f"\n[意图: {result['route']} | 建议科室: {result['department']}]")
                 print(result["answer"])

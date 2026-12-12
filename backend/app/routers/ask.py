@@ -50,7 +50,6 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
                                     ev["kind"], text=ev.get("text"), payload=ev.get("payload"))
 
     try:
-        # 旧：result = system.ask_with_sources(question)（单轮，无历史）
         result = system.ask_with_sources(question, history=history,
                                          event_sink=sink, prior_clarification=prior,
                                          feature=body.feature, record_provider=provider,
@@ -116,12 +115,10 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
                                         ev["kind"], text=ev.get("text"), payload=ev.get("payload"))
 
         try:
-            # 旧：for piece in system.ask_stream(question)（单轮，无历史）
             for piece in system.ask_stream(question, history=history, prior_clarification=prior,
                                            feature=body.feature, event_sink=sink,
                                            record_provider=provider, memory=memory):
                 if isinstance(piece, dict):
-                    # 旧：所有 dict 一律按 meta 发送；阶段二引擎可 yield {"_event":"tool",…}
                     event = piece.pop("_event", "meta")
                     if event == "meta":
                         route = piece.get("route")

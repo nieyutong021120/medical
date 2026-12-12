@@ -9,7 +9,7 @@
 @import "tailwindcss";
 
 @theme {
-  /* 品牌色族（旧HR蓝：#4f6ef7 / #3b5bfd / #22d3ee，已换医疗青绿） */
+  /* 品牌色族（医疗青绿） */
   --color-ink-900: #0c1222;
   --color-ink-800: #111a30;
   --color-ink-700: #1a2540;
@@ -46,7 +46,6 @@
     --ink-900: #0c1222;
     --ink-800: #111a30;
     --ink-700: #1a2540;
-    /* 旧HR蓝：--brand:#4f6ef7; --brand-deep:#3b5bfd; --brand-cyan:#22d3ee; */
     --brand: #0d9488;
     --brand-deep: #0f766e;
     --brand-cyan: #2dd4bf;
@@ -329,19 +328,16 @@
 
   .bot-suggests { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; animation: hr-rise 0.45s both; }
 
-  /* 旧：单层 flex-wrap，标签与 chip 互为兄弟项、chip 宽度随文本撑开 → 换行错乱
-  .bot-sources { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; animation: hr-rise 0.45s both; }
-  */
+  /* 溯源区：纵向布局（标题行 + 等宽两列网格容器） */
   .bot-sources { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border); display: flex; flex-direction: column; align-items: stretch; gap: 8px; animation: hr-rise 0.45s both; }
   /* 等宽两列网格；奇数条时末条独占整行，避免半宽孤儿 */
   .source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .source-list > :last-child:nth-child(odd) { grid-column: 1 / -1; }
   @media (max-width: 640px) { .source-list { grid-template-columns: 1fr; } }
   .source-chip {
-    /* 旧：display: inline-flex;（宽度由内容撑开；现作为网格子项等宽） */
     display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px;
     font-size: 12.3px; font-weight: 600; color: var(--brand-deep);
-    /* 旧HR蓝底：#eceefd / hover #dfe3fc */
+    /* 医疗青绿底，与主色 var(--brand) 同系 */
     background: #e4f5f2; padding: 6px 11px; border-radius: 8px;
     transition: background 0.15s, transform 0.15s;
   }

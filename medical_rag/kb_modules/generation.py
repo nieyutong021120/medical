@@ -1,10 +1,9 @@
 """
-生成集成模块 - 医疗问答生成（改自 hr_compliance_rag/kb_modules/generation.py）
+生成集成模块 - 医疗问答生成
 
-旧：法条上下文+角色视角+回答末尾拼接依据条款。现改为：
 - 上下文为检索到的参考QA对（患者问题+医生回答+科室+评分）
-- 溯源不再拼进answer文本，由后端以结构化sources返回，前端渲染卡片
-- 免责声明仍由代码确定性提供（DISCLAIMER常量），不依赖LLM自觉
+- 溯源不拼进answer文本，由后端以结构化sources返回，前端渲染卡片
+- 免责声明由代码确定性提供（DISCLAIMER常量），不依赖LLM自觉
 - 安全约束：不做确定性诊断、不给处方剂量、建议就医
 - 记忆体系：用户健康档案摘要经 memory 参数注入 prompt，实现个性化作答（医学结论仍以检索证据为准）
 """
@@ -14,8 +13,6 @@ import logging
 from typing import List
 
 from langchain_core.prompts import ChatPromptTemplate
-# 旧：Moonshot 官方 SDK 封装；现统一改用 ChatOpenAI 指向 OpenAI 兼容端点
-# from langchain_community.chat_models.moonshot import MoonshotChat
 from langchain_openai import ChatOpenAI
 from langchain_core.documents import Document
 from langchain_core.runnables import RunnablePassthrough
@@ -29,8 +26,7 @@ DISCLAIMER = "\n\n---\n⚠️ 本回答基于华佗开源医疗问答库（Huatu
 class GenerationModule:
     """生成集成模块 - 医疗问答"""
 
-    # 旧：def __init__(self, model_name: str = "kimi-k3", temperature: float = 0.2, max_tokens: int = 2048):
-    def __init__(self, model_name: str = "glm-5.3-flash", temperature: float = 0.2, max_tokens: int = 2048):
+    def __init__(self, model_name: str = "deepseek-flash-2", temperature: float = 0.2, max_tokens: int = 2048):
         self.model_name = model_name
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -39,18 +35,7 @@ class GenerationModule:
 
     def setup_llm(self):
         logger.info(f"正在初始化生成LLM: {self.model_name}")
-        # 旧：Moonshot 官方端点 + MOONSHOT_API_KEY；现换本地 OpenAI 兼容端点，
         # API_KEY / API_BASE_URL 来自 medical_rag/.env（后端 config.py 以 override=True 加载）
-        # api_key = os.getenv("MOONSHOT_API_KEY")
-        # if not api_key:
-        #     raise ValueError("请设置 MOONSHOT_API_KEY 环境变量")
-        # self.llm = MoonshotChat(
-        #     model=self.model_name,
-        #     temperature=self.temperature,
-        #     max_tokens=self.max_tokens,
-        #     max_retries=5,
-        #     moonshot_api_key=api_key,
-        # )
         api_key = os.getenv("API_KEY")
         if not api_key:
             raise ValueError("请设置 API_KEY 环境变量")
@@ -137,7 +122,6 @@ class GenerationModule:
     def _chain(self, context: str, history_block: str = "", memory_block: str = "",
                proposal_block: str = ""):
         return (
-            # 旧：{"question": RunnablePassthrough(), "context": lambda _: context}（无历史变量）
             {"question": RunnablePassthrough(), "context": lambda _: context,
              "history_block": lambda _: history_block,
              "memory_block": lambda _: memory_block,
@@ -147,8 +131,6 @@ class GenerationModule:
 
     def generate_answer(self, query: str, chunks: List[Document], history=None,
                         memory=None, proposal=None) -> str:
-        # 旧：answer + _build_citations(chunks) + DISCLAIMER（溯源改为结构化sources由后端返回）
-        # 旧：return self._chain(self._build_context(chunks)).invoke(query)（单轮）
         return self._chain(self._build_context(chunks),
                            self._history_block(history),
                            self._memory_block(memory),
@@ -156,7 +138,6 @@ class GenerationModule:
 
     def generate_answer_stream(self, query: str, chunks: List[Document], history=None,
                                memory=None, proposal=None):
-        # 旧：for chunk in self._chain(self._build_context(chunks)).stream(query)（单轮）
         for chunk in self._chain(self._build_context(chunks),
                                  self._history_block(history),
                                  self._memory_block(memory),

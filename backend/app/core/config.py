@@ -1,6 +1,6 @@
 """全局配置：环境加载 + 配置项（唯一来源）。
 
-加载顺序与旧 backend/main.py 一致：
+加载顺序：
 medical_rag/.env（override=True，RAG 密钥唯一权威）→ backend/.env（部署配置）。
 """
 
@@ -29,8 +29,9 @@ class Settings:
     JWT_ALGORITHM: str = "HS256"
     JWT_TTL_DAYS: int = 7           #JWT 7天有效期
     FRONTEND_URL: str = os.environ.get("FRONTEND_URL", "http://localhost:3000")
-    DATA_PATH: Path = ROOT / "Huatuo-Lite" / "format_data.jsonl"
-    INDEX_PATH: Path = RAG_DIR / "vector_index"
+    CLEAN_DATA_PATH: Path = ROOT / "Huatuo-Lite" / "format_data_clean.jsonl"
+    CLEAN_EMBEDDING_PATH: Path = ROOT / "Huatuo-Lite" / "clean_embeddings.npz"
+    QDRANT_PATH: Path = RAG_DIR / "qdrant_db"
 
 
 settings = Settings()

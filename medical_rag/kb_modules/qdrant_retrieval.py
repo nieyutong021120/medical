@@ -1,12 +1,11 @@
 """
-Qdrant 分科室混合检索模块（方案2：先定科室再检索 + 闸门不过回退全库）
+Qdrant 分科室混合检索模块（先定科室再检索 + 闸门不过回退全库）
 
-与 FAISS 版 RetrievalModule 接口一致（hybrid_search(query, top_k, filters)），
-agent_loop 工具与主程序闸门零改动。链路：
+链路：
   科室判定(LLM, 缓存) -> 该科室 collection 向量 + 该科室 BM25 -> RRF融合 + 质量加权
   -> 置信度闸门(双信号OR)未过 -> 全库向量 + 全库 BM25 兜底重排。
 向量侧相似度统一换算为 vector_score = 1 - cos（越小越相关），闸门阈值由
-config.qdrant_dist_confidence_threshold 提供（待评测扫参标定）。
+config.dist_confidence_threshold 提供（临时值，待评测扫参标定）。
 """
 
 import logging

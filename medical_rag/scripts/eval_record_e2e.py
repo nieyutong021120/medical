@@ -153,9 +153,10 @@ def main():
     from main import MedicalSystem
     from langchain_openai import ChatOpenAI
 
-    cfg = MedicalConfig()
-    cfg.data_path = str(RAG_DIR.parent / "Huatuo-Lite" / "format_data.jsonl")
-    cfg.index_save_path = str(RAG_DIR / "vector_index")
+    cfg = MedicalConfig(
+        clean_data_path=str(RAG_DIR.parent / "Huatuo-Lite" / "format_data_clean.jsonl"),
+        qdrant_path=str(RAG_DIR / "qdrant_db"),
+    )
 
     print("正在初始化生产系统（循环引擎 + 检索 + 生成，档案走假 store 回调）...")
     system = MedicalSystem(cfg)

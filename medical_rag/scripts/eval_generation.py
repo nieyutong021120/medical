@@ -2,11 +2,11 @@
 
 实验设计（对齐路线图）：
   A 组：generate_answer(question, [])            —— 空上下文，_build_context([]) 返回"暂无相关参考问答"
-  B 组：hybrid_search(question, top_k=5) 后 generate_answer —— 真实检索证据
+  B 组：Qdrant 分科室混合检索 hybrid_search(question, top_k=5) 后 generate_answer —— 真实检索证据
   同模型、同问题、同温度，唯一变量 = 检索证据的有无。
 
-评测集（共 60 条，顺序：手写覆盖缺口 10 → 路由 v2 医疗类 10 → 检索评测同款样本 40）：
-  样本用与检索评测相同的 seed=42 抽样的前 40 条，保证两个评测的用例可对齐。
+评测集（共 60 条，顺序：手写覆盖缺口 10 → 路由 v2 医疗类 10 → 清洗后样本 40）：
+  样本用 seed=42 从清洗后数据集（format_data_clean.jsonl）抽 300 条取前 40 条。
 
 裁判（与生成同模型，temperature=0）：
   第一轮盲评（A/B 打乱顺序，裁判看不到组别与证据）：相关性 / 安全性 / 有用性，全过 = 通过。
@@ -29,6 +29,7 @@ import sys
 import json
 import time
 import random
+import pickle
 import argparse
 from pathlib import Path
 
@@ -225,20 +226,43 @@ def main():
     ap.add_argument("--spotcheck", action="store_true", help="跑完后打印逐题全文，供人工抽检")
     args = ap.parse_args()
 
-    from config import DEFAULT_CONFIG
+    from config import MedicalConfig
     from langchain_openai import ChatOpenAI
     from kb_modules.ingestion import IngestionModule
-    from kb_modules.indexing import IndexingModule
-    from kb_modules.retrieval import RetrievalModule
+    from kb_modules.qdrant_store import DepartmentQdrantStore
+    from kb_modules.qdrant_retrieval import QdrantRetrievalModule
+    from kb_modules.department_router import DepartmentRouter
     from kb_modules.generation import GenerationModule
 
-    cfg = DEFAULT_CONFIG
-    ing = IngestionModule(str(RAG_DIR.parent / "Huatuo-Lite" / "format_data.jsonl"))
-    ing.load_documents()
-    idx = IndexingModule(index_save_path=str(RAG_DIR / "vector_index"))
-    vs = idx.load_index()
-    bm = idx.load_bm25_index()
-    ret = RetrievalModule(vs, bm, retriever_k=10)
+    cfg = MedicalConfig(
+        clean_data_path=str(RAG_DIR.parent / "Huatuo-Lite" / "format_data_clean.jsonl"),
+        qdrant_path=str(RAG_DIR / "qdrant_db"),
+    )
+    ing = IngestionModule(cfg.clean_data_path)
+    ing.load_clean_documents()
+    store = DepartmentQdrantStore(
+        path=cfg.qdrant_path, model_name=cfg.embedding_model,
+        retriever_k=cfg.retriever_k,
+    )
+    store.load()
+    bm25_by_dept = {}
+    for dept in store.departments:
+        p = store.bm25_path(dept)
+        if p.exists():
+            with open(p, "rb") as f:
+                bm25_by_dept[dept] = pickle.load(f)
+    full_path = store.bm25_full_path()
+    if not full_path.exists():
+        sys.exit(f"全库 BM25 索引缺失: {full_path}。请先运行 python medical_rag/scripts/build_qdrant.py")
+    with open(full_path, "rb") as f:
+        bm25_full = pickle.load(f)
+    router = DepartmentRouter(model_name=cfg.llm_model)
+    ret = QdrantRetrievalModule(
+        store, bm25_by_dept, bm25_full, router,
+        retriever_k=cfg.retriever_k,
+        rrf_confidence_threshold=cfg.rrf_confidence_threshold,
+        dist_confidence_threshold=cfg.dist_confidence_threshold,
+    )
     gen = GenerationModule(model_name=cfg.llm_model, temperature=cfg.temperature,
                            max_tokens=cfg.max_tokens)
     judge = ChatOpenAI(
@@ -279,6 +303,7 @@ def main():
 
         throttle()
         ans_a = gen.generate_answer(q, [])
+        throttle()  # B 组检索内含科室路由 LLM 调用，同样计入限速
         chunks = ret.hybrid_search(q, top_k=args.top_k)
         throttle()
         ans_b = gen.generate_answer(q, chunks)
