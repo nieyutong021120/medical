@@ -5,9 +5,11 @@
 
 流程：清洗产物缺失时先跑 data/clean_pipeline.py -> 读清洗数据 + 复用问题向量
 -> 按科室重建 Qdrant collection 并入库 -> 构建/缓存分科室倒排 BM25 + 全库兜底 BM25。
+Qdrant collection 与 BM25 索引已存在时跳过重建（--force 强制重刷）。
 qdrant_db 目录同时只允许一个进程打开，构建期间不要启动后端。
 """
 
+import argparse
 import os
 import pickle
 import subprocess
@@ -98,7 +100,18 @@ def build_bm25(store: DepartmentQdrantStore, records, config: MedicalConfig):
     print(f"[BM25] 全库兜底: {len(records)}条 -> {store.bm25_full_path().name}", flush=True)
 
 
+def bm25_files_ready(store: DepartmentQdrantStore) -> bool:
+    """分科室与全库兜底 BM25 索引是否都已存在。"""
+    return store.bm25_full_path().exists() and all(
+        store.bm25_path(d).exists() for d in store.departments)
+
+
 def main():
+    parser = argparse.ArgumentParser(description="构建 Qdrant 分科室向量库与 BM25 索引")
+    parser.add_argument("--force", action="store_true",
+                        help="强制全量重建，忽略已存在的 collection 与 BM25 索引")
+    args = parser.parse_args()
+
     config = MedicalConfig(
         clean_data_path=str(ROOT / "Huatuo-Lite" / "format_data_clean.jsonl"),
         clean_embedding_path=str(ROOT / "Huatuo-Lite" / "clean_embeddings.npz"),
@@ -108,24 +121,39 @@ def main():
     ensure_clean_data(clean, emb)
     print(f"清洗数据: {clean.name} -> Qdrant: {config.qdrant_path}", flush=True)
 
-    records = load_clean_records(clean)
-    data = np.load(emb, allow_pickle=False)
-    ids, vectors = data["ids"], data["vectors"]
-    if len(records) != len(vectors):
-        raise RuntimeError(
-            f"清洗数据({len(records)})与向量缓存({len(vectors)})条数不一致，"
-            f"请重跑 python data/clean_pipeline.py --force")
-    for i, r in enumerate(records):
-        if r["chunk_id"] != str(ids[i]):
-            raise RuntimeError(
-                "清洗数据与向量缓存行序不同步，请重跑 python data/clean_pipeline.py --force")
-
     store = DepartmentQdrantStore(
         path=config.qdrant_path, model_name=config.embedding_model,
         retriever_k=config.retriever_k,
     )
-    store.build(records, vectors)
-    build_bm25(store, records, config)
+    qdrant_ready = store.is_built() if not args.force else False
+    bm25_ok = bm25_files_ready(store) if not args.force else False
+
+    if qdrant_ready and bm25_ok:
+        print("Qdrant 与 BM25 索引均已存在，跳过重建（--force 可强制重刷）", flush=True)
+    else:
+        records = load_clean_records(clean)
+        data = np.load(emb, allow_pickle=False)
+        ids, vectors = data["ids"], data["vectors"]
+        if len(records) != len(vectors):
+            raise RuntimeError(
+                f"清洗数据({len(records)})与向量缓存({len(vectors)})条数不一致，"
+                f"请重跑 python data/clean_pipeline.py --force")
+        for i, r in enumerate(records):
+            if r["chunk_id"] != str(ids[i]):
+                raise RuntimeError(
+                    "清洗数据与向量缓存行序不同步，请重跑 python data/clean_pipeline.py --force")
+
+        if not qdrant_ready:
+            store.build(records, vectors)
+        else:
+            print("Qdrant 各科室 collection 已存在，跳过入库（--force 可强制重刷）", flush=True)
+        if not bm25_ok:
+            build_bm25(store, records, config)
+        else:
+            print("BM25 索引已存在，跳过构建（--force 可强制重刷）", flush=True)
+
+    # 释放文件锁后，新实例才能重新打开同一本地库
+    store.close()
 
     # 回载验证：新实例重新打开本地库并抽样检索
     store2 = DepartmentQdrantStore(

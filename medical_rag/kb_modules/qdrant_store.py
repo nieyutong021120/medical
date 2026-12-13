@@ -122,6 +122,20 @@ class DepartmentQdrantStore:
         print(f"[Qdrant] 全量入库完成: {len(records)}条 / {len(self.departments)}个collection",
               flush=True)
 
+    def is_built(self) -> bool:
+        """各科室 collection 是否全部就绪（存在即可跳过重建）。"""
+        if self.client is None:
+            self.connect()
+        return all(
+            self.client.collection_exists(self.collection_name(d))
+            for d in self.departments)
+
+    def close(self):
+        """释放本地库文件锁（同一目录同时仅一个进程可打开）。"""
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
     def load(self) -> "DepartmentQdrantStore":
         """服务启动加载：连接并校验各科室 collection 就绪。"""
         if self.client is None:
