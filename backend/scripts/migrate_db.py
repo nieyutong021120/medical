@@ -2,7 +2,7 @@
 
 用法（运行机）：
   python backend/scripts/migrate_db.py --source backend/data/medical_assistant.db
-环境：DATABASE_URL 指向目标 PostgreSQL（如 postgresql+psycopg://user:pass@localhost:5432/medical）
+环境：DATABASE_URL 指向目标 PostgreSQL（写在 backend/.env 或进程环境变量均可，脚本自动加载 .env）
 
 流程：目标库建表（幂等，含 records 版本/冲突列迁移）→ 按外键依赖顺序逐表拷贝 →
 逐表行数校验。幂等：目标表已有数据则跳过（存在即跳过）；--force 清空目标表后重拷
@@ -18,8 +18,11 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
 from sqlalchemy import create_engine, inspect, text  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 
 from app.db import database as db  # noqa: E402
+
+load_dotenv(BACKEND_DIR / ".env")  # 独立运行时读 backend/.env（服务进程由 config.py 加载）
 
 # 拷贝顺序（外键依赖：先父后子）
 TABLES = ["users", "conversations", "messages", "threads", "events",
