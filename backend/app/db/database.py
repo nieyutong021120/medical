@@ -582,7 +582,7 @@ def list_pending_approvals(user_id: str) -> list:
     with _connect() as conn:
         conn.execute(text(
             "UPDATE approvals SET status = 'expired', decided_at = :now "
-            "WHERE user_id = :user_id AND status = 'pending' AND expires_at < :expiry"),
+            "WHERE user_id = :user_id AND status = 'pending' AND expires_at <= :expiry"),
             {"now": now, "user_id": user_id, "expiry": now})
         rows = conn.execute(text(
             "SELECT * FROM approvals WHERE user_id = :user_id AND status = 'pending' "
@@ -611,7 +611,9 @@ def decide_approval(user_id: str, approval_id: str, decision: str, conflict_fn=N
             status = "expired" if row["status"] == "expired" else "conflict"
             return status, _approval_to_dict(row), []
         now = _now_ms()
-        if row["expires_at"] < now:
+        # 到点即过期（<= 而非 <）：ttl=0 的审批创建时刻即过期，
+        # 用 < 会在创建与决策落在同一毫秒时误判未过期（时序竞态）
+        if row["expires_at"] <= now:
             conn.execute(text(
                 "UPDATE approvals SET status = 'expired', decided_at = :now WHERE id = :id"),
                 {"now": now, "id": approval_id})
