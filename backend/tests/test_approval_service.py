@@ -7,7 +7,9 @@ provider 事件流（approval_requested/approval_decided）与线程状态迁移
 记忆注入过滤压缩（Batch 1：类别/关键词/时间过滤、item 分组、截断与预算封顶）/
 档案版本与冲突（Batch 2：覆盖失效/否定失效/并存/失效值重建、冲突预览、查询只取 active）。
 
-运行（工作区 shell 即可，仅标准库）：
+Batch 3 起走 SQLAlchemy 数据访问层；仅需 sqlalchemy（无需 LLM/检索/数据库服务，SQLite 临时库隔离）。
+
+运行（工作区 shell 即可）：
   /d/anaconda/python.exe -X utf8 backend/tests/test_approval_service.py
 """
 
@@ -15,6 +17,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from sqlalchemy import text
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
@@ -24,8 +28,10 @@ from app.services import record_service, thread_service  # noqa: E402
 
 
 def fresh_db():
-    """隔离临时库：把 DB_PATH 指向临时文件后建表。"""
-    db.DB_PATH = Path(tempfile.mkdtemp(prefix="med_record_test_")) / "test.db"
+    """隔离临时库：configure 指向临时 SQLite 文件后建表。"""
+    path = Path(tempfile.mkdtemp(prefix="med_record_test_")) / "test.db"
+    db.DB_PATH = path
+    db.configure(f"sqlite:///{path.as_posix()}")
     db.init_db()
 
 
@@ -293,9 +299,10 @@ def test_record_version_conflict():
 
     def rows_by_value(value):
         with db._connect() as conn:
-            rows = conn.execute(
+            rows = conn.execute(text(
                 "SELECT status, version, supersedes_id FROM records "
-                "WHERE user_id = ? AND value = ?", (u["id"], value)).fetchall()
+                "WHERE user_id = :user_id AND value = :value"),
+                {"user_id": u["id"], "value": value}).mappings().all()
         return [dict(r) for r in rows]
 
     appr1, recs1 = approve([{"item": "疾病史", "value": "高血压"}])

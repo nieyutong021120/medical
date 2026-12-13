@@ -16,14 +16,14 @@
 - **相似病例展示**：每条回答附参考 QA 卡片，点击打开抽屉查看医生原始回答
 - **知识库概览**：总量/科室分布/平均回答长度统计（来自后端实测），score=5 样例可搜索、按科室筛选
 - **用户认证**：注册/登录 + JWT（HS256，7 天有效，localStorage 存储），全部业务接口需登录
-- **会话管理**：后端 SQLite 持久化 + 按用户 id 隔离；多会话、删除可撤销、消息反馈
+- **会话管理**：后端 SQLAlchemy 持久化（SQLite 默认 / PostgreSQL 可选）+ 按用户 id 隔离；多会话、删除可撤销、消息反馈
 
 ## 技术栈
 
 | 层 | 技术 |
 | --- | --- |
 | 前端 | Next.js 15（App Router，`output: 'export'` 静态导出）、React 19、Tailwind CSS v4、anime.js 4 |
-| 后端 | FastAPI + uvicorn，SSE 流式接口，JWT（PyJWT）用户认证，SQLite（WAL）用户与会话存储 |
+| 后端 | FastAPI + uvicorn，SSE 流式接口，JWT（PyJWT）用户认证，SQLAlchemy（SQLite/PostgreSQL）用户与会话存储 |
 | RAG | LangChain 模块骨架：ingestion / qdrant_store / qdrant_retrieval / department_router / agent_loop / generation |
 | 检索 | Qdrant（本地嵌入式，17 个分科室 collection）+ 倒排 BM25（分科室 + 全库兜底），RRF 融合 + score 加权 + 科室路由 + 置信度闸门 |
 | 模型 | 嵌入 BAAI/bge-small-zh-v1.5（本地 HF 缓存，离线加载）；生成 deepseek-flash-2（OpenAI 兼容端点，`API_BASE_URL` 可配，默认 `https://api.llm.ustc.edu.cn/v1`，temperature 0.2） |
@@ -111,7 +111,7 @@ lib/medicalStore.js         会话 CRUD 客户端（带 Bearer 头）
 backend/                    FastAPI 后端（分层结构，入口 backend.app.main:app）
   app/main.py               只做组装：创建 app、挂中间件、include 路由、lifespan
   app/core/                 config.py（Settings/环境加载）、logging.py（setup_logging）
-  app/db/database.py        SQLite 连接/init_db + 用户与会话 CRUD（backend/data/medical_assistant.db）
+  app/db/database.py        SQLAlchemy 连接/init_db + 用户与会话 CRUD（默认 backend/data/medical_assistant.db，DATABASE_URL 切 PG）
   app/schemas/              Pydantic 模型：auth / ask / conversation
   app/services/             业务逻辑：rag_service（RAG 引导）、auth_service（JWT）、conversation_service、
                             record_service（审批协议）、thread_service（线程状态机）

@@ -3,3 +3,7 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 python-dotenv>=1.0.0
 PyJWT>=2.0
+# Batch 3：SQLAlchemy 数据访问层（SQLite 开发 / PostgreSQL 生产共用，1.4/2.0 均可）
+sqlalchemy>=1.4.0
+# Batch 3：PostgreSQL 驱动（仅 PG 部署需要；默认 SQLite 开发可不装）
+psycopg[binary]>=3.1

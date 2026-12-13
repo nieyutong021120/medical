@@ -26,7 +26,7 @@
 | 层 | 技术 |
 |---|---|
 | 前端 | Next.js 15（App Router，`output:'export'` 静态导出）、React 19、Tailwind CSS v4、anime.js |
-| 后端 | FastAPI + uvicorn、Pydantic、PyJWT（HS256，7 天）、SQLite（WAL） |
+| 后端 | FastAPI + uvicorn、Pydantic、PyJWT（HS256，7 天）、SQLAlchemy（SQLite 开发 / PostgreSQL 生产，PG 走连接池） |
 | RAG 框架 | LangChain 模块化骨架（`ChatOpenAI`、`ChatPromptTemplate`、`HuggingFaceEmbeddings`、`BM25Retriever`） |
 | 向量库 | Qdrant 本地嵌入式（免 Docker），16 个科室 collection，余弦距离 |
 | 检索 | bge-small-zh-v1.5（问题嵌入）+ jieba 倒排 BM25 + RRF 融合 + bge-reranker-base 交叉编码器精排 |
@@ -51,7 +51,7 @@ FastAPI 后端 (backend/)      鉴权 / 会话 / 线程状态机 / 审批协议 
 medical_rag 引擎              Agent 决策循环 → 检索 → 精排 → 生成
    │
    ▼
-format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite
+format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite/PostgreSQL
 ```
 
 两个关键分层思想：
@@ -67,7 +67,7 @@ format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite
 | `lib/` | 前端 API / SSE / JWT / 会话客户端 |
 | `backend/app/routers/` | HTTP 路由层（health/auth/ask/conversations/approvals/threads） |
 | `backend/app/services/` | 业务层（RAG 引导、线程、审批、会话、认证） |
-| `backend/app/db/database.py` | SQLite 8 张表的全部 SQL |
+| `backend/app/db/database.py` | SQLAlchemy 数据访问层：8 张表全部 SQL（SQLite/PostgreSQL 双方言，DATABASE_URL 切换） |
 | `medical_rag/main.py` | 系统组装、route 收尾、生成兜底 |
 | `medical_rag/kb_modules/` | 检索/生成/Agent/工具/科室路由等模块 |
 | `data/` + `medical_rag/scripts/` | 离线清洗、建库、评测 |

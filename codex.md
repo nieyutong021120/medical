@@ -60,7 +60,7 @@ Qdrant 保存的是医疗知识，不是用户个人记忆；用户健康档案�
 
 | 记忆类型 | 技术实现 |
 |---|---|
-| 短期记忆 | SQLite 持久化会话 + Sliding Window |
+| 短期记忆 | SQLAlchemy 持久化会话（SQLite/PostgreSQL）+ Sliding Window |
 | 长期记忆 | 结构化 `records` 表 + 用户 ID 隔离 |
 | 语义知识记忆 | Qdrant 向量检索 |
 | 关键词记忆 | BM25 倒排索引 |
@@ -135,6 +135,8 @@ WAL 能改善读写并发，但 SQLite 仍存在单写者限制、写事务排�
 
 改进方式：生产环境迁移到 PostgreSQL；使用连接池和事务隔离；对 `user_id`、`conversation_id`、`thread_id`、`created_at` 建索引；事件表按时间或租户分区；审计事件异步写入消息队列；使用 Redis 缓存会话热数据；读写分离，查询使用只读副本。
 
+> 状态（2026-12-13，Batch 3 已落地）：数据访问层已重写为 SQLAlchemy（SQLite 开发 / PostgreSQL 生产双方言，`DATABASE_URL` 切换，PG 内置连接池 `DATABASE_POOL_SIZE`/`DATABASE_POOL_OVERFLOW` + `pool_pre_ping`），`scripts/migrate_db.py` 一次性数据迁移。剩余：事件表分区、MQ 异步审计、Redis 缓存（Batch 4）。
+
 ## 5. 高并发场景下的问题与方案
 
 ### 当前瓶颈
@@ -195,4 +197,4 @@ FastAPI Stateless Workers
 
 ## 7. 总结
 
-项目采用“**会话滑动窗口 + 结构化健康档案 + RAG 外部知识库**”的分层 Memory 架构：通过 SQLite/PostgreSQL 持久化会话和用户档案，使用 Qdrant、BM25 和 Reranker 管理医疗知识，通过 Prompt Memory Injection 注入 Agent 与生成模块，并利用 `RunContext` 实现请求级状态隔离。当前方案适合中小规模部署；面向高并发和海量数据，可进一步演进为 Redis 热记忆、PostgreSQL 持久化、向量化长期记忆、Qdrant 集群、消息队列异步审计和分层索引架构。
+项目采用“**会话滑动窗口 + 结构化健康档案 + RAG 外部知识库**”的分层 Memory 架构：通过 SQLAlchemy（SQLite/PostgreSQL）持久化会话和用户档案，使用 Qdrant、BM25 和 Reranker 管理医疗知识，通过 Prompt Memory Injection 注入 Agent 与生成模块，并利用 `RunContext` 实现请求级状态隔离。当前方案适合中小规模部署；面向高并发和海量数据，可进一步演进为 Redis 热记忆、向量化长期记忆、Qdrant 集群、消息队列异步审计和分层索引架构。

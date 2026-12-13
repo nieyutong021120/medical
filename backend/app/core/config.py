@@ -22,6 +22,13 @@ load_dotenv(RAG_DIR / ".env", override=True)
 load_dotenv(BACKEND_DIR / ".env")
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
 class Settings:
     """后端配置项；JWT_SECRET 缺失时启动即报错，避免签发不可验证的 token。"""
 
@@ -29,6 +36,12 @@ class Settings:
     JWT_ALGORITHM: str = "HS256"
     JWT_TTL_DAYS: int = 7           #JWT 7天有效期
     FRONTEND_URL: str = os.environ.get("FRONTEND_URL", "http://localhost:3000")
+    # Batch 3：数据库连接串。空 = 默认 SQLite（backend/data/medical_assistant.db）；
+    # PG 部署设为 postgresql+psycopg://user:pass@host:5432/dbname。
+    # 注意：db 层直接读环境变量（config 导入即校验 JWT_SECRET，测试环境无 .env 会挂）。
+    DATABASE_URL: str = os.environ.get("DATABASE_URL", "")
+    DATABASE_POOL_SIZE: int = _env_int("DATABASE_POOL_SIZE", 10)
+    DATABASE_POOL_OVERFLOW: int = _env_int("DATABASE_POOL_OVERFLOW", 20)
     CLEAN_DATA_PATH: Path = ROOT / "Huatuo-Lite" / "format_data_clean.jsonl"
     CLEAN_EMBEDDING_PATH: Path = ROOT / "Huatuo-Lite" / "clean_embeddings.npz"
     QDRANT_PATH: Path = RAG_DIR / "qdrant_db"
