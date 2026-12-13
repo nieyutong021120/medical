@@ -30,10 +30,20 @@ function ToInt([string]$s) {
     if ($s -match '^-?\d+') { return [int]($s.Trim()) }
     return -9999
 }
+# PowerShell 5.1 把含引号的 JSON 当命令行参数传给 curl.exe 时引号会被剥掉（后端 422），
+# 因此所有 JSON 请求体一律落临时文件，用 --data-binary @文件 传给 curl。
+function JsonBodyFile([object]$body) {
+    $tmp = Join-Path $env:TEMP ("smoke_b4_" + [guid]::NewGuid().ToString("N") + ".json")
+    [System.IO.File]::WriteAllText($tmp, ($body | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    return $tmp
+}
 function Ask([string]$token, [object]$body, [int]$maxSec = 300) {
-    $json = $body | ConvertTo-Json -Compress
-    return curl.exe -s -N --max-time $maxSec -X POST "$BaseUrl/api/ask/stream" `
-        -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d $json 2>&1 | Out-String
+    $f = JsonBodyFile $body
+    try {
+        return curl.exe -s -N --max-time $maxSec -X POST "$BaseUrl/api/ask/stream" `
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" `
+            --data-binary "@$f" 2>&1 | Out-String
+    } finally { Remove-Item $f -ErrorAction SilentlyContinue }
 }
 
 Write-Host "== 前置检查 =="
@@ -48,25 +58,37 @@ Pass "后端健康检查通过"
 
 Write-Host "`n== 步骤6：会话最近消息缓存 =="
 $user = "smoke_b4_" + (Get-Random -Maximum 99999)
-$reg = curl.exe -s -X POST "$BaseUrl/api/auth/register" -H "Content-Type: application/json" `
-    -d (@{username = $user; password = "pass1234"} | ConvertTo-Json -Compress) 2>&1 | Out-String
+$regF = JsonBodyFile @{username = $user; password = "pass1234"}
+try {
+    $reg = curl.exe -s -X POST "$BaseUrl/api/auth/register" -H "Content-Type: application/json" `
+        --data-binary "@$regF" 2>&1 | Out-String
+} finally { Remove-Item $regF -ErrorAction SilentlyContinue }
 try {
     $j = $reg | ConvertFrom-Json
     $token = $j.token; $uid = $j.user.id
 } catch { Fail "注册失败"; Write-Host (Tail $reg); exit 1 }
+if (-not $token) { Fail "注册失败（响应无 token）"; Write-Host (Tail $reg); exit 1 }
 Pass "注册成功：$user"
 
-$conv = curl.exe -s -X POST "$BaseUrl/api/conversations" -H "Authorization: Bearer $token" `
-    -H "Content-Type: application/json" -d '{"title":"batch4冒烟"}' 2>&1 | Out-String
-try { $convId = ($conv | ConvertFrom-Json).id } catch { Fail "会话创建失败"; Write-Host (Tail $conv); exit 1 }
+$convF = JsonBodyFile @{title = "batch4冒烟"}
+try {
+    $conv = curl.exe -s -X POST "$BaseUrl/api/conversations" -H "Authorization: Bearer $token" `
+        -H "Content-Type: application/json" --data-binary "@$convF" 2>&1 | Out-String
+} finally { Remove-Item $convF -ErrorAction SilentlyContinue }
+try { $convId = ($conv | ConvertFrom-Json).id } catch { $convId = $null }
+if (-not $convId) { Fail "会话创建失败"; Write-Host (Tail $conv); exit 1 }
 Pass "会话创建：$convId"
 
 foreach ($m in @(
         @{role = "user"; text = "高血压饮食要注意什么"},
         @{role = "assistant"; text = "建议低盐低脂饮食，定期监测血压。"})) {
-    curl.exe -s -X POST "$BaseUrl/api/conversations/$convId/messages" `
-        -H "Authorization: Bearer $token" -H "Content-Type: application/json" `
-        -d ($m | ConvertTo-Json -Compress) 2>&1 | Out-Null
+    $mf = JsonBodyFile $m
+    try {
+        $mr = curl.exe -s -X POST "$BaseUrl/api/conversations/$convId/messages" `
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" `
+            --data-binary "@$mf" 2>&1 | Out-String
+    } finally { Remove-Item $mf -ErrorAction SilentlyContinue }
+    if ($mr -notmatch '"id"') { Fail "追加消息失败"; Write-Host (Tail $mr 300); exit 1 }
 }
 Pass "已向会话追加 2 条消息"
 
@@ -83,8 +105,12 @@ $ttlVal = ToInt (docker exec medical-redis redis-cli TTL $convKey 2>&1 | Out-Str
 if ($ttlVal -gt 0 -and $ttlVal -le 1800) { Pass "TTL 正常：$ttlVal 秒" } else { Fail "TTL 异常：$ttlVal" }
 
 # 写路径失效自检：追加消息后缓存应失效并回填新内容
-curl.exe -s -X POST "$BaseUrl/api/conversations/$convId/messages" -H "Authorization: Bearer $token" `
-    -H "Content-Type: application/json" -d (@{role = "user"; text = "有糖尿病能吃水果吗"} | ConvertTo-Json -Compress) 2>&1 | Out-Null
+$mf2 = JsonBodyFile @{role = "user"; text = "有糖尿病能吃水果吗"}
+try {
+    $mr2 = curl.exe -s -X POST "$BaseUrl/api/conversations/$convId/messages" -H "Authorization: Bearer $token" `
+        -H "Content-Type: application/json" --data-binary "@$mf2" 2>&1 | Out-String
+} finally { Remove-Item $mf2 -ErrorAction SilentlyContinue }
+if ($mr2 -notmatch '"id"') { Fail "追加第 3 条消息失败"; Write-Host (Tail $mr2 300) }
 $out2 = Ask $token @{question = "那我还能吃米饭吗"; conversation_id = $convId}
 if ($out2 -match "event: done") { Pass "第 2 轮问答完成" } else { Fail "第 2 轮问答未完成"; Write-Host (Tail $out2 500) }
 $get2 = docker exec medical-redis redis-cli GET $convKey 2>&1 | Out-String
@@ -100,8 +126,11 @@ else {
     Fail "首次 run_id 请求未完成（若后端失败会释放键，后续 409 验证不成立）"
     Write-Host (Tail $o1 500)
 }
-$o2 = curl.exe -s -i -X POST "$BaseUrl/api/ask/stream" -H "Authorization: Bearer $token" `
-    -H "Content-Type: application/json" -d ($idemBody | ConvertTo-Json -Compress) 2>&1 | Out-String
+$idemF = JsonBodyFile $idemBody
+try {
+    $o2 = curl.exe -s -i -X POST "$BaseUrl/api/ask/stream" -H "Authorization: Bearer $token" `
+        -H "Content-Type: application/json" --data-binary "@$idemF" 2>&1 | Out-String
+} finally { Remove-Item $idemF -ErrorAction SilentlyContinue }
 if ($o2 -match "409") { Pass "重复 run_id 返回 409" } else { Fail "重复 run_id 未返回 409"; Write-Host (Tail $o2 400) }
 if ($o2 -match "run_id") { Pass "409 提示语正确" } else { Fail "409 提示语异常" }
 
