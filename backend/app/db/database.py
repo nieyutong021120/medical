@@ -30,7 +30,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import (Column, ForeignKey, Index, Integer, MetaData,
+from sqlalchemy import (BigInteger, Column, ForeignKey, Index, Integer, MetaData,
                         String, Table, Text, create_engine, event, inspect, text)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -119,14 +119,14 @@ users_t = Table("users", metadata,
                 Column("username", String, nullable=False, unique=True),
                 Column("password_hash", String, nullable=False),
                 Column("salt", String, nullable=False),
-                Column("created_at", Integer, nullable=False))
+                Column("created_at", BigInteger, nullable=False))
 
 conversations_t = Table("conversations", metadata,
                         Column("id", String, primary_key=True),
                         Column("client_id", String, nullable=False),
                         Column("title", String, nullable=False),
-                        Column("created_at", Integer, nullable=False),
-                        Column("updated_at", Integer, nullable=False))
+                        Column("created_at", BigInteger, nullable=False),
+                        Column("updated_at", BigInteger, nullable=False))
 
 messages_t = Table("messages", metadata,
                    Column("id", String, primary_key=True),
@@ -135,7 +135,7 @@ messages_t = Table("messages", metadata,
                           nullable=False),
                    Column("role", String, nullable=False),
                    Column("text", String, nullable=False),
-                   Column("ts", Integer, nullable=False),
+                   Column("ts", BigInteger, nullable=False),
                    Column("kind", String),
                    Column("feedback", String),
                    Column("payload_json", Text))
@@ -148,8 +148,8 @@ threads_t = Table("threads", metadata,
                   Column("status", String, nullable=False, server_default="idle"),
                   Column("snapshot_json", Text),
                   Column("pending_event_id", String),
-                  Column("created_at", Integer, nullable=False),
-                  Column("updated_at", Integer, nullable=False))
+                  Column("created_at", BigInteger, nullable=False),
+                  Column("updated_at", BigInteger, nullable=False))
 
 events_t = Table("events", metadata,
                  Column("id", String, primary_key=True),
@@ -161,7 +161,7 @@ events_t = Table("events", metadata,
                  Column("kind", String, nullable=False),
                  Column("text", Text),
                  Column("payload_json", Text),
-                 Column("ts", Integer, nullable=False))
+                 Column("ts", BigInteger, nullable=False))
 
 approvals_t = Table("approvals", metadata,
                     Column("id", String, primary_key=True),
@@ -172,9 +172,9 @@ approvals_t = Table("approvals", metadata,
                     Column("payload_json", Text, nullable=False),
                     Column("summary", String, nullable=False),
                     Column("status", String, nullable=False, server_default="pending"),
-                    Column("created_at", Integer, nullable=False),
-                    Column("expires_at", Integer, nullable=False),
-                    Column("decided_at", Integer))
+                    Column("created_at", BigInteger, nullable=False),
+                    Column("expires_at", BigInteger, nullable=False),
+                    Column("decided_at", BigInteger))
 
 records_t = Table("records", metadata,
                   Column("id", String, primary_key=True),
@@ -183,11 +183,11 @@ records_t = Table("records", metadata,
                   Column("value", String, nullable=False),
                   Column("source_thread_id", String),
                   Column("source_turn", Integer),
-                  Column("created_at", Integer, nullable=False),
+                  Column("created_at", BigInteger, nullable=False),
                   Column("status", String, nullable=False, server_default="active"),
                   Column("supersedes_id", String),
                   Column("version", Integer, nullable=False, server_default="1"),
-                  Column("updated_at", Integer))
+                  Column("updated_at", BigInteger))
 
 # 用药提醒记录（Batch D，与 records 同构但无版本/冲突列；仅"记录提醒"，定时调度为后续批次）
 medication_reminders_t = Table("medication_reminders", metadata,
@@ -197,7 +197,7 @@ medication_reminders_t = Table("medication_reminders", metadata,
                                Column("value", String, nullable=False),
                                Column("source_thread_id", String),
                                Column("source_turn", Integer),
-                               Column("created_at", Integer, nullable=False))
+                               Column("created_at", BigInteger, nullable=False))
 
 Index("idx_messages_conv", messages_t.c.conversation_id, messages_t.c.ts)
 Index("idx_conv_client", conversations_t.c.client_id, conversations_t.c.updated_at)
@@ -220,7 +220,7 @@ def _migrate_records(conn):
     if "version" not in cols:
         conn.execute(text("ALTER TABLE records ADD COLUMN version INTEGER NOT NULL DEFAULT 1"))
     if "updated_at" not in cols:
-        conn.execute(text("ALTER TABLE records ADD COLUMN updated_at INTEGER"))
+        conn.execute(text("ALTER TABLE records ADD COLUMN updated_at BIGINT"))
         conn.execute(text("UPDATE records SET updated_at = created_at WHERE updated_at IS NULL"))
 
 

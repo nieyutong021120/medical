@@ -16,14 +16,14 @@
 - **相似病例展示**：每条回答附参考 QA 卡片，点击打开抽屉查看医生原始回答
 - **知识库概览**：总量/科室分布/平均回答长度统计（来自后端实测），score=5 样例可搜索、按科室筛选
 - **用户认证**：注册/登录 + JWT（HS256，7 天有效，localStorage 存储），全部业务接口需登录
-- **会话管理**：后端 SQLAlchemy 持久化（SQLite 默认 / PostgreSQL 可选）+ 按用户 id 隔离；多会话、删除可撤销、消息反馈
+- **会话管理**：后端 SQLAlchemy 持久化（SQLite 默认 / PostgreSQL 可选）+ Redis 最近消息缓存（可选，缺席自动回源）+ 按用户 id 隔离；多会话、删除可撤销、消息反馈
 
 ## 技术栈
 
 | 层 | 技术 |
 | --- | --- |
 | 前端 | Next.js 15（App Router，`output: 'export'` 静态导出）、React 19、Tailwind CSS v4、anime.js 4 |
-| 后端 | FastAPI + uvicorn，SSE 流式接口，JWT（PyJWT）用户认证，SQLAlchemy（SQLite/PostgreSQL）用户与会话存储 |
+| 后端 | FastAPI + uvicorn，SSE 流式接口，JWT（PyJWT）用户认证，SQLAlchemy（SQLite/PostgreSQL）用户与会话存储，Redis 会话缓存 + run_id 幂等键（可选） |
 | RAG | LangChain 模块骨架：ingestion / qdrant_store / qdrant_retrieval / department_router / agent_loop / generation |
 | 检索 | Qdrant（本地嵌入式，17 个分科室 collection）+ 倒排 BM25（分科室 + 全库兜底），RRF 融合 + score 加权 + 科室路由 + 置信度闸门 |
 | 模型 | 嵌入 BAAI/bge-small-zh-v1.5（本地 HF 缓存，离线加载）；生成 deepseek-flash-2（OpenAI 兼容端点，`API_BASE_URL` 可配，默认 `https://api.llm.ustc.edu.cn/v1`，temperature 0.2） |
@@ -40,7 +40,7 @@
 ```bash
 # Python 依赖（建议 conda/venv 独立环境）
 pip install -r medical_rag/requirements.txt   # RAG 引擎
-pip install -r backend/requirements.txt       # FastAPI 后端（fastapi/uvicorn/PyJWT/dotenv）
+pip install -r backend/requirements.txt       # FastAPI 后端（fastapi/uvicorn/PyJWT/dotenv/SQLAlchemy/psycopg/redis）
 ```
 
 ### 2. 数据清洗 + 构建分科室向量库（首次必须，CPU 嵌入 17.8 万条约需数十分钟）
@@ -112,9 +112,10 @@ backend/                    FastAPI 后端（分层结构，入口 backend.app.m
   app/main.py               只做组装：创建 app、挂中间件、include 路由、lifespan
   app/core/                 config.py（Settings/环境加载）、logging.py（setup_logging）
   app/db/database.py        SQLAlchemy 连接/init_db + 用户与会话 CRUD（默认 backend/data/medical_assistant.db，DATABASE_URL 切 PG）
+  app/db/redis_client.py    Redis 客户端（可选，缺席降级）：JSON 读写 + SET NX 幂等锁
   app/schemas/              Pydantic 模型：auth / ask / conversation
   app/services/             业务逻辑：rag_service（RAG 引导）、auth_service（JWT）、conversation_service、
-                            record_service（审批协议）、thread_service（线程状态机）
+                            record_service（审批协议）、thread_service（线程状态机）、cache_service（会话缓存 + 幂等键编排）
   app/routers/              APIRouter：health / auth / ask / conversations / approvals / threads + deps
   requirements.txt          后端运行依赖（RAG 依赖另见 medical_rag/requirements.txt）
 backend/.env / .env.example 后端配置（FRONTEND_URL CORS 白名单、JWT_SECRET）

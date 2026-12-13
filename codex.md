@@ -60,7 +60,7 @@ Qdrant 保存的是医疗知识，不是用户个人记忆；用户健康档案�
 
 | 记忆类型 | 技术实现 |
 |---|---|
-| 短期记忆 | SQLAlchemy 持久化会话（SQLite/PostgreSQL）+ Sliding Window |
+| 短期记忆 | SQLAlchemy 持久化会话（SQLite/PostgreSQL）+ Redis 最近消息缓存（cache-aside，缺席自动回源）+ Sliding Window |
 | 长期记忆 | 结构化 `records` 表 + 用户 ID 隔离 |
 | 语义知识记忆 | Qdrant 向量检索 |
 | 关键词记忆 | BM25 倒排索引 |
@@ -135,7 +135,7 @@ WAL 能改善读写并发，但 SQLite 仍存在单写者限制、写事务排�
 
 改进方式：生产环境迁移到 PostgreSQL；使用连接池和事务隔离；对 `user_id`、`conversation_id`、`thread_id`、`created_at` 建索引；事件表按时间或租户分区；审计事件异步写入消息队列；使用 Redis 缓存会话热数据；读写分离，查询使用只读副本。
 
-> 状态（2026-12-13，Batch 3 已落地）：数据访问层已重写为 SQLAlchemy（SQLite 开发 / PostgreSQL 生产双方言，`DATABASE_URL` 切换，PG 内置连接池 `DATABASE_POOL_SIZE`/`DATABASE_POOL_OVERFLOW` + `pool_pre_ping`），`scripts/migrate_db.py` 一次性数据迁移。剩余：事件表分区、MQ 异步审计、Redis 缓存（Batch 4）。
+> 状态（2026-12-13，Batch 3/4 已落地）：数据访问层已重写为 SQLAlchemy（SQLite 开发 / PostgreSQL 生产双方言，`DATABASE_URL` 切换，PG 内置连接池 `DATABASE_POOL_SIZE`/`DATABASE_POOL_OVERFLOW` + `pool_pre_ping`），`scripts/migrate_db.py` 一次性数据迁移。Batch 4：Redis 会话最近消息缓存（`conversation_id → 最近 20 条`，cache-aside + 写路径失效，归属校验防越权）+ `run_id` 幂等键（SET NX，重复提交 409，Redis 缺席 fail-open 降级）；memory 快照不做缓存（词面过滤毫秒级、失效难管）。剩余：事件表分区、MQ 异步审计、会话分布式锁、事件异步批量落库。
 
 ## 5. 高并发场景下的问题与方案
 
@@ -172,9 +172,9 @@ FastAPI Stateless Workers
 
 - Agent Worker 无状态化；
 - `RunContext` 只存在于当前请求；
-- 会话历史放入 Redis，数据库作为持久化源；
+- 会话历史放入 Redis（已落地：最近消息缓存，见问题五状态），数据库作为持久化源；
 - 采用 `user_id + conversation_id` 作为缓存键；
-- 对重复请求使用幂等键；
+- 对重复请求使用幂等键（已落地：可选 `run_id`，Redis SET NX 占锁 + 24h TTL）；
 - 对同一会话使用分布式锁，避免消息乱序；
 - 工具调用设置超时、重试和熔断；
 - 将事件写入 MQ 后异步批量落库；
@@ -197,4 +197,4 @@ FastAPI Stateless Workers
 
 ## 7. 总结
 
-项目采用“**会话滑动窗口 + 结构化健康档案 + RAG 外部知识库**”的分层 Memory 架构：通过 SQLAlchemy（SQLite/PostgreSQL）持久化会话和用户档案，使用 Qdrant、BM25 和 Reranker 管理医疗知识，通过 Prompt Memory Injection 注入 Agent 与生成模块，并利用 `RunContext` 实现请求级状态隔离。当前方案适合中小规模部署；面向高并发和海量数据，可进一步演进为 Redis 热记忆、向量化长期记忆、Qdrant 集群、消息队列异步审计和分层索引架构。
+项目采用“**会话滑动窗口 + 结构化健康档案 + RAG 外部知识库**”的分层 Memory 架构：通过 SQLAlchemy（SQLite/PostgreSQL）持久化会话和用户档案，使用 Qdrant、BM25 和 Reranker 管理医疗知识，通过 Prompt Memory Injection 注入 Agent 与生成模块，并利用 `RunContext` 实现请求级状态隔离。会话最近消息已接 Redis 缓存（缺席降级直连数据库）。当前方案适合中小规模部署；面向高并发和海量数据，可进一步演进为向量化长期记忆、Qdrant 集群、消息队列异步审计和分层索引架构。

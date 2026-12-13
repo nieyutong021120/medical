@@ -1,9 +1,11 @@
-"""会话业务规则：持久化 id 统一生成、撤销删除时重建消息 id。SQL 在 db/database.py。"""
+"""会话业务规则：持久化 id 统一生成、撤销删除时重建消息 id。SQL 在 db/database.py。
+Batch 4 起会话最近消息走 Redis 缓存（cache-aside，写路径失效），Redis 缺席自动回源。"""
 
 import uuid
 
 from ..db import database as db
 from ..schemas.conversation import ConversationIn
+from . import cache_service
 
 
 def uid() -> str:
@@ -27,7 +29,10 @@ def update_title(user_id: str, conv_id: str, title: str) -> bool:
 
 
 def delete_conversation(user_id: str, conv_id: str) -> bool:
-    return db.delete_conversation(user_id, conv_id)
+    ok = db.delete_conversation(user_id, conv_id)
+    if ok:
+        cache_service.invalidate_conversation(conv_id)
+    return ok
 
 
 def append_message(user_id: str, conv_id: str, message: dict):
@@ -35,6 +40,7 @@ def append_message(user_id: str, conv_id: str, message: dict):
     message["id"] = uid()
     if not db.append_message(user_id, conv_id, message):
         return None
+    cache_service.invalidate_conversation(conv_id)
     return message
 
 
@@ -44,12 +50,17 @@ def update_feedback(user_id: str, msg_id: str, feedback) -> bool:
 
 def build_history(user_id: str, conv_id: str, question: str,
                   max_turns: int = 4, max_chars: int = 1500) -> list:
-    """取会话近期历史供多轮问答：最近 max_turns 轮、总长 ≤ max_chars，从新到旧整轮装桶。"""
-    conv = db.get_conversation(user_id, conv_id)
-    if not conv:
-        return []
+    """取会话近期历史供多轮问答：最近 max_turns 轮、总长 ≤ max_chars，从新到旧整轮装桶。
+    消息先查 Redis 缓存（归属校验），未命中回源 DB 并回填最近 N 条。"""
+    msgs = cache_service.get_recent_messages(user_id, conv_id)
+    if msgs is None:
+        conv = db.get_conversation(user_id, conv_id)
+        if not conv:
+            return []
+        msgs = conv["messages"]
+        cache_service.put_recent_messages(user_id, conv_id, msgs)
     msgs = [
-        m for m in conv["messages"]
+        m for m in msgs
         if m["role"] in ("user", "assistant")
         and m.get("kind") != "error" and (m.get("text") or "").strip()
     ]

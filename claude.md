@@ -26,7 +26,7 @@
 | 层 | 技术 |
 |---|---|
 | 前端 | Next.js 15（App Router，`output:'export'` 静态导出）、React 19、Tailwind CSS v4、anime.js |
-| 后端 | FastAPI + uvicorn、Pydantic、PyJWT（HS256，7 天）、SQLAlchemy（SQLite 开发 / PostgreSQL 生产，PG 走连接池） |
+| 后端 | FastAPI + uvicorn、Pydantic、PyJWT（HS256，7 天）、SQLAlchemy（SQLite 开发 / PostgreSQL 生产，PG 走连接池）、Redis（可选：会话最近消息缓存 + run_id 幂等键，缺席自动降级） |
 | RAG 框架 | LangChain 模块化骨架（`ChatOpenAI`、`ChatPromptTemplate`、`HuggingFaceEmbeddings`、`BM25Retriever`） |
 | 向量库 | Qdrant 本地嵌入式（免 Docker），16 个科室 collection，余弦距离 |
 | 检索 | bge-small-zh-v1.5（问题嵌入）+ jieba 倒排 BM25 + RRF 融合 + bge-reranker-base 交叉编码器精排 |
@@ -46,12 +46,12 @@
    │ HTTP / SSE + JWT
    ▼
 FastAPI 后端 (backend/)      鉴权 / 会话 / 线程状态机 / 审批协议 / 事件落库
-   │ importlib 动态加载
+   │ importlib 动态加载        （Batch 4：Redis 会话缓存 + run_id 幂等键，可选降级）
    ▼
 medical_rag 引擎              Agent 决策循环 → 检索 → 精排 → 生成
    │
    ▼
-format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite/PostgreSQL
+format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite/PostgreSQL + Redis
 ```
 
 两个关键分层思想：
@@ -66,8 +66,9 @@ format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite/PostgreSQL
 | `app/` + `components/medical/` | Next.js 外壳与医疗 UI 组件 |
 | `lib/` | 前端 API / SSE / JWT / 会话客户端 |
 | `backend/app/routers/` | HTTP 路由层（health/auth/ask/conversations/approvals/threads） |
-| `backend/app/services/` | 业务层（RAG 引导、线程、审批、会话、认证） |
+| `backend/app/services/` | 业务层（RAG 引导、线程、审批、会话、认证、Redis 缓存编排） |
 | `backend/app/db/database.py` | SQLAlchemy 数据访问层：8 张表全部 SQL（SQLite/PostgreSQL 双方言，DATABASE_URL 切换） |
+| `backend/app/db/redis_client.py` | Redis 客户端（可选）：JSON 读写 + SET NX 幂等锁；redis 包懒加载、连接失败一次探测后 fail-open |
 | `medical_rag/main.py` | 系统组装、route 收尾、生成兜底 |
 | `medical_rag/kb_modules/` | 检索/生成/Agent/工具/科室路由等模块 |
 | `data/` + `medical_rag/scripts/` | 离线清洗、建库、评测 |
@@ -261,7 +262,8 @@ awaiting_approval → completed（审批决策后）
 - **前端静态导出**：`output:'export'`，`NEXT_PUBLIC_API_URL` 构建期固化，改地址必须重新 build；
 - **鉴权**：JWT 存 `localStorage`，所有业务请求带 `Authorization: Bearer`；401 时 `lib/auth.js` 清 token 并广播 `medical:unauthorized`，主组件退回登录页；
 - **跨域**：后端 CORS 只放行 `FRONTEND_URL` 白名单，不依赖 Cookie 同站限制；
-- **REST + SSE 双通道**：一次性 `/api/ask` 作为 SSE 不可用时的兜底，主链路走 `/api/ask/stream`。
+- **REST + SSE 双通道**：一次性 `/api/ask` 作为 SSE 不可用时的兜底，主链路走 `/api/ask/stream`；
+- **幂等键**：请求体可选带 `run_id`（Batch 4），后端 Redis SET NX 占锁（24h TTL），重复提交返回 409 防重放；执行失败自动释放允许同键重试；前端暂未接入（旧客户端不传则无幂等保护）。
 
 ### 7.2 SSE 事件协议
 

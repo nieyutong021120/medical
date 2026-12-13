@@ -7,3 +7,5 @@ PyJWT>=2.0
 sqlalchemy>=1.4.0
 # Batch 3：PostgreSQL 驱动（仅 PG 部署需要；默认 SQLite 开发可不装）
 psycopg[binary]>=3.1
+# Batch 4：Redis 会话缓存 + 幂等键（可选；未安装/未启动时自动降级直连数据库）
+redis>=5.0

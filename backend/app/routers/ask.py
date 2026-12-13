@@ -11,7 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from ..schemas.ask import AskIn
-from ..services import conversation_service, rag_service, record_service, thread_service
+from ..services import (cache_service, conversation_service, rag_service,
+                        record_service, thread_service)
 from .deps import current_user
 
 logger = logging.getLogger("medical-backend")
@@ -30,6 +31,9 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     question = body.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question 不能为空")
+    client_run_id = (body.run_id or "").strip() or None
+    if client_run_id and not cache_service.claim_run(_user["id"], client_run_id):
+        raise HTTPException(status_code=409, detail="该请求已处理（run_id 重复）")
     system = rag_service.get_system(request.app)
     history = (conversation_service.build_history(_user["id"], body.conversation_id, question)
                if body.conversation_id else [])
@@ -38,7 +42,7 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
                                                  type_=body.feature)
     thread_id = thread["id"]
     prior = thread_service.prior_clarification(thread)
-    run_id = thread_service.uid()
+    run_id = client_run_id or thread_service.uid()
     turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
     # 统一决策空间：档案/用药提醒工具回调 per-request 构造（查询/建审批），由工具层注入决策循环；
     # memory 为按问题过滤压缩后的档案摘要（记忆体系），随每轮注入决策与生成
@@ -56,6 +60,8 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
                                          memory=memory)
     except Exception as e:  # LLM/检索异常统一转为 500，前端展示错误气泡
         logger.exception("问答失败")
+        if client_run_id:
+            cache_service.release_run(_user["id"], client_run_id)
         thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
         thread_service.finish_turn(_user["id"], thread_id, "failed")
         raise HTTPException(status_code=500, detail=str(e))
@@ -88,6 +94,9 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
     question = body.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question 不能为空")
+    client_run_id = (body.run_id or "").strip() or None
+    if client_run_id and not cache_service.claim_run(_user["id"], client_run_id):
+        raise HTTPException(status_code=409, detail="该请求已处理（run_id 重复）")
     system = rag_service.get_system(request.app)
     history = (conversation_service.build_history(_user["id"], body.conversation_id, question)
                if body.conversation_id else [])
@@ -98,7 +107,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
                                                      type_=body.feature)
         thread_id = thread["id"]
         prior = thread_service.prior_clarification(thread)
-        run_id = thread_service.uid()
+        run_id = client_run_id or thread_service.uid()
         turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
         route = None
         approval = None
@@ -151,11 +160,15 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
             yield _sse("done", {}, seq)
         except GeneratorExit:
             # 客户端断开：本轮中断，留 audit 事件并置失败（生成解耦由后续批次处理）
+            if client_run_id:
+                cache_service.release_run(_user["id"], client_run_id)
             thread_service.record_event(thread_id, run_id, turn, "system", text="客户端断开连接")
             thread_service.finish_turn(_user["id"], thread_id, "failed")
             raise
         except Exception as e:
             logger.exception("流式问答失败")
+            if client_run_id:
+                cache_service.release_run(_user["id"], client_run_id)
             thread_service.record_event(thread_id, run_id, turn, "error", text=str(e))
             thread_service.finish_turn(_user["id"], thread_id, "failed")
             yield _sse("error", {"detail": str(e)})
