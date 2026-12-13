@@ -41,9 +41,9 @@ def ask(body: AskIn, request: Request, _user: dict = Depends(current_user)):
     run_id = thread_service.uid()
     turn = thread_service.begin_turn(_user["id"], thread_id, run_id, question)
     # 统一决策空间：档案/用药提醒工具回调 per-request 构造（查询/建审批），由工具层注入决策循环；
-    # memory 为用户已登记档案条目（记忆体系），随每轮注入决策与生成
+    # memory 为按问题过滤压缩后的档案摘要（记忆体系），随每轮注入决策与生成
     provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
-    memory = record_service.get_user_records(_user["id"])
+    memory = record_service.build_memory(_user["id"], question)
 
     def sink(ev):
         thread_service.record_event(thread_id, run_id, turn,
@@ -104,7 +104,7 @@ def ask_stream(body: AskIn, request: Request, _user: dict = Depends(current_user
         approval = None
         answer_parts = []
         provider = record_service.make_provider(_user["id"], thread_id, run_id, turn)
-        memory = record_service.get_user_records(_user["id"])
+        memory = record_service.build_memory(_user["id"], question)
 
         def sink(ev):
             # 工具事件经 yield 由下方记录（含 id 行），此处只落决策/终结类事件，避免双写

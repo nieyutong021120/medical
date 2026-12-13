@@ -3,7 +3,9 @@
 覆盖：审批创建/同意落库（同事务）/拒绝不落库/重复决策幂等(conflict)/过期(expired)/
 跨用户隔离(not_found)/惰性过期列表/档案查询过滤/同 item+value 去重/
 provider 事件流（approval_requested/approval_decided）与线程状态迁移（awaiting_approval→completed）/
-用药提醒审批（Batch D：action_type 分发落 medication_reminders、类别校验、与档案表隔离）。
+用药提醒审批（Batch D：action_type 分发落 medication_reminders、类别校验、与档案表隔离）/
+记忆注入过滤压缩（Batch 1：类别/关键词/时间过滤、item 分组、截断与预算封顶）/
+档案版本与冲突（Batch 2：覆盖失效/否定失效/并存/失效值重建、冲突预览、查询只取 active）。
 
 运行（工作区 shell 即可，仅标准库）：
   /d/anaconda/python.exe -X utf8 backend/tests/test_approval_service.py
@@ -233,6 +235,105 @@ def test_medication_reminder_flow():
     check("校验失败不产生审批", db.list_pending_approvals(u["id"]) == [])
 
 
+def test_build_memory_filtering():
+    print("[7] 记忆注入（Batch 1）：类别/关键词/时间过滤 + item 分组 + 截断与预算")
+    fresh_db()
+    u = new_user("frank")
+    thread = db.create_thread(u["id"], type_="record")
+    appr = db.create_approval(u["id"], thread["id"], 1, "record_write",
+                              [{"item": "疾病史", "value": "高血压"},
+                               {"item": "用药", "value": "氨氯地平"},
+                               {"item": "过敏史", "value": "青霉素"},
+                               {"item": "手术史", "value": "阑尾切除术"}],
+                              "s", record_service.APPROVAL_TTL_MS)
+    record_service.decide(u["id"], appr["id"], "approve")
+
+    mem = record_service.build_memory(u["id"], "我吃降压药要注意什么")
+    check("类别关键词命中用药", [m["item"] for m in mem] == ["用药"])
+    check("无关条目被过滤", all(m["item"] != "手术史" for m in mem))
+
+    mem2 = record_service.build_memory(u["id"], "我平时要注意什么")
+    check("全不命中回退最近条目", len(mem2) == 4)
+
+    # 同 item 分组：两条用药都命中类别关键词时只留一条
+    appr2 = db.create_approval(u["id"], thread["id"], 2, "record_write",
+                               [{"item": "用药", "value": "阿司匹林"}], "s",
+                               record_service.APPROVAL_TTL_MS)
+    record_service.decide(u["id"], appr2["id"], "approve")
+    mem3 = record_service.build_memory(u["id"], "我吃什么药")
+    check("同 item 只留一条", [m["item"] for m in mem3].count("用药") == 1)
+
+    # 截断与预算：超长 value 截到 snippet，总注入量不超预算
+    long_val = "阿" * 200
+    appr3 = db.create_approval(u["id"], thread["id"], 3, "record_write",
+                               [{"item": "其他", "value": long_val}], "s",
+                               record_service.APPROVAL_TTL_MS)
+    record_service.decide(u["id"], appr3["id"], "approve")
+    mem4 = record_service.build_memory(u["id"], "其他")
+    check("value 截断到 snippet",
+          all(len(m["value"]) <= record_service.MEMORY_VALUE_SNIPPET for m in mem4))
+    check("总注入量不超预算",
+          sum(len(m["value"]) for m in mem4) <= record_service.MEMORY_TOTAL_BUDGET)
+
+    check("空档案记忆为空", record_service.build_memory(new_user("fresh")["id"], "任何问题") == [])
+
+
+def test_record_version_conflict():
+    print("[8] 档案版本与冲突（Batch 2）：覆盖/否定/并存/重建 + 冲突预览 + 只取 active")
+    fresh_db()
+    u = new_user("grace")
+    thread = db.create_thread(u["id"], type_="record")
+    provider = record_service.make_provider(u["id"], thread["id"], "run-1", 1)
+
+    def approve(entries):
+        appr = provider["create_approval"](entries, "s")
+        status, _, recs = record_service.decide(u["id"], appr["id"], "approve")
+        assert status == "ok", f"approve 失败: {status}"
+        return appr, recs
+
+    def rows_by_value(value):
+        with db._connect() as conn:
+            rows = conn.execute(
+                "SELECT status, version, supersedes_id FROM records "
+                "WHERE user_id = ? AND value = ?", (u["id"], value)).fetchall()
+        return [dict(r) for r in rows]
+
+    appr1, recs1 = approve([{"item": "疾病史", "value": "高血压"}])
+    check("新事实 version=1", recs1[0]["version"] == 1)
+    check("建审批无冲突预览", not appr1.get("conflicts"))
+
+    appr2, recs2 = approve([{"item": "疾病史", "value": "高血压3年"}])
+    check("覆盖：新条目 version=2 并链 supersedes_id",
+          recs2[0]["version"] == 2 and recs2[0]["supersedes_id"] == recs1[0]["id"])
+    check("审批卡预览覆盖", appr2.get("conflicts") == [
+        {"item": "疾病史", "value": "高血压3年",
+         "affected": [{"value": "高血压", "action": "superseded"}]}])
+    check("旧条目置 superseded", rows_by_value("高血压")[0]["status"] == "superseded")
+    check("查询只见 active", [r["value"] for r in db.query_records(u["id"])] == ["高血压3年"])
+
+    appr3, recs3 = approve([{"item": "疾病史", "value": "没有高血压"}])
+    check("审批卡预览更正", appr3.get("conflicts") == [
+        {"item": "疾病史", "value": "没有高血压",
+         "affected": [{"value": "高血压3年", "action": "negated"}]}])
+    check("被否定条目置 negated", rows_by_value("高血压3年")[0]["status"] == "negated")
+    check("否定后只剩否定事实",
+          [r["value"] for r in db.query_records(u["id"])] == ["没有高血压"])
+
+    approve([{"item": "疾病史", "value": "糖尿病"}])
+    check("同 item 无重叠并存", sorted(r["value"] for r in db.query_records(u["id"]))
+          == sorted(["没有高血压", "糖尿病"]))
+
+    appr5, recs5 = approve([{"item": "疾病史", "value": "高血压"}])
+    check("失效值可重建（active-only 去重不拦）", recs5[0]["version"] == 2
+          and recs5[0]["supersedes_id"] == recs3[0]["id"]
+          and "高血压" in [r["value"] for r in db.query_records(u["id"])])
+
+    # 用药提醒表无版本/冲突列，行为不变
+    appr6 = provider["create_medication_approval"](
+        [{"item": "药品", "value": "阿司匹林"}], "阿司匹林")
+    check("用药提醒审批无 conflicts 字段", appr6.get("conflicts") == [])
+
+
 def main():
     test_approval_lifecycle()
     test_reject_and_expiry()
@@ -240,6 +341,8 @@ def main():
     test_dedupe_and_provider_flow()
     test_provider_validation()
     test_medication_reminder_flow()
+    test_build_memory_filtering()
+    test_record_version_conflict()
     print(f"\n全部通过: {len(PASSED)} 项")
 
 

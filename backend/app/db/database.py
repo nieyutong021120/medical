@@ -9,6 +9,8 @@ threads/events（P0 新增）：Agent 任务执行层——线程状态机 + 不
 messages 继续做用户可见文本的展示层；threads/events 记录执行过程（状态、工具轨迹、审计）。
 threads.conv_id 仅关联不设外键：删除会话不删线程，执行记录作为审计留存。
 approvals/records（Batch C 新增）：审批协议（动作类操作先审批后执行）+ 健康档案条目。
+records 版本/冲突（Batch 2）：status（active/superseded/negated）+ version + supersedes_id，
+写入同事务按冲突计划失效旧条目；查询/注入只取 active，失效条目仅在事件流与表中留痕。
 """
 
 import hashlib
@@ -104,7 +106,11 @@ CREATE TABLE IF NOT EXISTS records (
     value            TEXT NOT NULL,
     source_thread_id TEXT,
     source_turn      INTEGER,
-    created_at       INTEGER NOT NULL
+    created_at       INTEGER NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'active',
+    supersedes_id    TEXT,
+    version          INTEGER NOT NULL DEFAULT 1,
+    updated_at       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_records_user ON records(user_id, item);
 -- 用药提醒记录（Batch D，与 records 同构；仅"记录提醒"，定时调度为后续批次）
@@ -143,12 +149,28 @@ def _connect():
         conn.close()
 
 
+def _migrate_records(conn):
+    """records 版本/冲突列迁移（Batch 2）：列存在即跳过（幂等）；存量行由 DEFAULT 置 active/version=1，
+    updated_at 回填 created_at。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(records)").fetchall()}
+    if "status" not in cols:
+        conn.execute("ALTER TABLE records ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+    if "supersedes_id" not in cols:
+        conn.execute("ALTER TABLE records ADD COLUMN supersedes_id TEXT")
+    if "version" not in cols:
+        conn.execute("ALTER TABLE records ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+    if "updated_at" not in cols:
+        conn.execute("ALTER TABLE records ADD COLUMN updated_at INTEGER")
+        conn.execute("UPDATE records SET updated_at = created_at WHERE updated_at IS NULL")
+
+
 def init_db():
-    """建库建表（WAL 模式），幂等，可重复调用。"""
+    """建库建表（WAL 模式）+ 列迁移，幂等，可重复调用。"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _connect() as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(_SCHEMA)
+        _migrate_records(conn)
 
 
 # ---------- 用户账号（JWT 认证） ----------
@@ -444,7 +466,7 @@ def list_events(thread_id: str, after_seq: int = 0, run_id: str = None) -> list:
 # ---------- 审批与健康档案（Batch C） ----------
 
 def _approval_to_dict(row: sqlite3.Row) -> dict:
-    """approvals 行 → 审批 dict（payload_json 还原 items 列表）。"""
+    """approvals 行 → 审批 dict（payload_json 还原 items 与冲突预览 conflicts）。"""
     payload = json.loads(row["payload_json"] or "{}")
     return {
         "id": row["id"], "user_id": row["user_id"], "thread_id": row["thread_id"],
@@ -452,21 +474,25 @@ def _approval_to_dict(row: sqlite3.Row) -> dict:
         "items": payload.get("items", []), "summary": row["summary"],
         "status": row["status"], "created_at": row["created_at"],
         "expires_at": row["expires_at"], "decided_at": row["decided_at"],
+        "conflicts": payload.get("conflicts", []),
     }
 
 
 def create_approval(user_id: str, thread_id: str, turn: int, action_type: str,
-                    items: list, summary: str, ttl_ms: int) -> dict:
-    """创建待审批项（items 序列化进 payload_json），返回完整审批 dict。"""
+                    items: list, summary: str, ttl_ms: int, extra_payload: dict = None) -> dict:
+    """创建待审批项（items 序列化进 payload_json，extra_payload 追加如冲突预览），返回完整审批 dict。"""
     aid = str(uuid.uuid4())
     now = _now_ms()
+    payload = {"items": items}
+    if extra_payload:
+        payload.update(extra_payload)
     with _connect() as conn:
         conn.execute(
             "INSERT INTO approvals (id, user_id, thread_id, turn, action_type, payload_json, "
             "summary, status, created_at, expires_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, "
             "'pending', ?, ?, NULL)",
             (aid, user_id, thread_id, turn, action_type,
-             json.dumps({"items": items}, ensure_ascii=False), summary, now, now + ttl_ms),
+             json.dumps(payload, ensure_ascii=False), summary, now, now + ttl_ms),
         )
     with _connect() as conn:
         row = conn.execute("SELECT * FROM approvals WHERE id = ?", (aid,)).fetchone()
@@ -502,8 +528,11 @@ def list_pending_approvals(user_id: str) -> list:
 _ACTION_TABLES = {"record_write": "records", "medication_reminder": "medication_reminders"}
 
 
-def decide_approval(user_id: str, approval_id: str, decision: str):
-    """审批决策（事务）：approve 按 action_type 同事务写入目标表（同用户同 item+value 去重）。
+def decide_approval(user_id: str, approval_id: str, decision: str, conflict_fn=None):
+    """审批决策（事务）：approve 按 action_type 同事务写入目标表（同用户同 item+value 去重，仅限 active 行）。
+    records 写入带版本/冲突处理：conflict_fn(existing_rows, item, value) 返回
+    {terminate: {旧id: superseded|negated}, supersedes_id, version}，旧条目同事务置失效、
+    新条目按计划写 version 与 supersedes_id（medication_reminders 无此列，走原逻辑）。
     返回 (状态, 审批, 本次新写入的条目)。状态: ok / conflict（已处理）/ expired / not_found。"""
     with _connect() as conn:
         row = conn.execute(
@@ -532,30 +561,70 @@ def decide_approval(user_id: str, approval_id: str, decision: str):
         if decision == "approve" and table:
             items = json.loads(row["payload_json"] or "{}").get("items", [])
             for e in items:
-                dup = conn.execute(
-                    f"SELECT 1 FROM {table} WHERE user_id = ? AND item = ? AND value = ?",
-                    (user_id, e["item"], e["value"]),
-                ).fetchone()
-                if dup:
-                    continue
-                rid = str(uuid.uuid4())
-                conn.execute(
-                    f"INSERT INTO {table} (id, user_id, item, value, source_thread_id, "
-                    "source_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (rid, user_id, e["item"], e["value"], row["thread_id"], row["turn"], now),
-                )
-                records.append({
-                    "id": rid, "item": e["item"], "value": e["value"],
-                    "source_thread_id": row["thread_id"], "source_turn": row["turn"],
-                    "created_at": now,
-                })
+                if table == "records":
+                    dup = conn.execute(
+                        "SELECT 1 FROM records WHERE user_id = ? AND item = ? AND value = ? "
+                        "AND status = 'active'",
+                        (user_id, e["item"], e["value"]),
+                    ).fetchone()
+                    if dup:
+                        continue
+                    plan = {"terminate": {}, "supersedes_id": None, "version": 1}
+                    if conflict_fn:
+                        existing = conn.execute(
+                            "SELECT id, item, value, version FROM records "
+                            "WHERE user_id = ? AND item = ? AND status = 'active'",
+                            (user_id, e["item"]),
+                        ).fetchall()
+                        plan = (conflict_fn([dict(r) for r in existing],
+                                            e["item"], e["value"]) or plan)
+                    for rid, st in (plan.get("terminate") or {}).items():
+                        conn.execute(
+                            "UPDATE records SET status = ?, updated_at = ? "
+                            "WHERE id = ? AND user_id = ?",
+                            (st, now, rid, user_id),
+                        )
+                    rid = str(uuid.uuid4())
+                    conn.execute(
+                        "INSERT INTO records (id, user_id, item, value, source_thread_id, "
+                        "source_turn, created_at, status, supersedes_id, version, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                        (rid, user_id, e["item"], e["value"], row["thread_id"], row["turn"],
+                         now, plan.get("supersedes_id"), plan.get("version", 1), now),
+                    )
+                    records.append({
+                        "id": rid, "item": e["item"], "value": e["value"],
+                        "source_thread_id": row["thread_id"], "source_turn": row["turn"],
+                        "created_at": now, "status": "active",
+                        "version": plan.get("version", 1),
+                        "supersedes_id": plan.get("supersedes_id"),
+                    })
+                else:
+                    dup = conn.execute(
+                        f"SELECT 1 FROM {table} WHERE user_id = ? AND item = ? AND value = ?",
+                        (user_id, e["item"], e["value"]),
+                    ).fetchone()
+                    if dup:
+                        continue
+                    rid = str(uuid.uuid4())
+                    conn.execute(
+                        f"INSERT INTO {table} (id, user_id, item, value, source_thread_id, "
+                        "source_turn, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (rid, user_id, e["item"], e["value"], row["thread_id"], row["turn"], now),
+                    )
+                    records.append({
+                        "id": rid, "item": e["item"], "value": e["value"],
+                        "source_thread_id": row["thread_id"], "source_turn": row["turn"],
+                        "created_at": now,
+                    })
         fresh = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
         return "ok", _approval_to_dict(fresh), records
 
 
 def query_records(user_id: str, keyword: str = None, limit: int = 20) -> list:
-    """按关键词模糊查询用户档案条目（item/value 任一命中；keyword 为空返回全部）。"""
-    sql = "SELECT id, item, value, source_thread_id, source_turn, created_at FROM records WHERE user_id = ?"
+    """按关键词模糊查询用户档案条目（仅 active；item/value 任一命中；keyword 为空返回全部）。"""
+    sql = ("SELECT id, item, value, source_thread_id, source_turn, created_at, version "
+           "FROM records WHERE user_id = ? AND status = 'active'")
     args = [user_id]
     if keyword:
         sql += " AND (item LIKE ? OR value LIKE ?)"

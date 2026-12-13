@@ -182,7 +182,7 @@ format_data_clean.jsonl + Qdrant 分科室库 + BM25 pkl + SQLite
 
 ### 5.4 记忆体系
 
-每轮后端取 `record_service.get_user_records()` 全量档案作为 `memory`：
+每轮后端取 `record_service.build_memory()` 按问题过滤压缩后的档案作为 `memory`（Batch 1：类别关键词 + 词面重叠 + 时间过滤，item 分组 + 截断 + 预算封顶）：
 
 - 决策侧注入 `_user_content()`：理解"这个药"、构造检索词、防重复提议；
 - 生成侧注入 `_memory_block()`：个性化作答；

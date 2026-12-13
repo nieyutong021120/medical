@@ -28,10 +28,10 @@
 用户确认后的疾病史、用药、过敏史等信息持久化到 `records` 表。每轮请求通过：
 
 ```python
-memory = record_service.get_user_records(user_id)
+memory = record_service.build_memory(user_id, question)
 ```
 
-获取用户档案摘要，并注入两个位置：
+按问题过滤压缩档案（类别关键词 + 词面重叠 + 时间，item 分组 + 截断封顶），并注入两个位置：
 
 - `AgentLoop`：辅助意图判断、指代消解、检索词构造、防止重复提案；
 - `GenerationModule`：用于个性化回答。
